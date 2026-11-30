@@ -1065,6 +1065,116 @@ BLOCK=boot
 只有当你**改了内核的 ABI**（比如改了 `struct task_struct` 但没用 KABI 槽位），
 才需要重新编译所有 vendor 模块。本项目通过 KABI 槽位避免了这一点。
 
+### 4.11 补丁文件用 CRLF 行尾会全部 reject
+
+#### 现象
+
+```text
+patch: **** malformed patch at line 8: ...
+```
+
+或者每一个 hunk 都 `FAILED`，但文件内容肉眼看起来完全正常。
+
+#### 原因
+
+补丁里每一行都是**精确匹配**。文件如果是 Windows 的 CRLF 行尾，
+`patch` 会拿 `"  foo\r"` 去匹配源码里的 `"  foo"`，当然对不上。
+Git 在 Windows 上默认 `core.autocrlf=true`，会把文本文件自动转成 CRLF，
+补丁尤其容易中招。
+
+#### 解决
+
+```bash
+# 1) 转成 LF
+sed -i 's/\r$//' *.patch
+# 或
+python3 -c "import sys,io; [io.open(f,'wb').write(io.open(f,'rb').read().replace(b'\r\n',b'\n')) for f in sys.argv[1:]]" *.patch
+
+# 2) 让 Git 以后别再碰它们（仓库根目录的 .gitattributes）
+cat >> .gitattributes <<'EOF'
+*.patch -text
+*.cfg   -text
+EOF
+```
+
+#### 验证
+
+```bash
+git ls-files --eol | grep -E 'crlf|mixed'
+# 补丁文件不应该出现在结果里
+```
+
+本项目发布前就踩过这个：7 个补丁里有 4 个是 CRLF，转成 LF 之后
+在干净 `git archive HEAD` 上 dry-run 才全部 CLEAN。
+
+### 4.12 往 `by-name/modem` 写成功，不代表 BBG 失效
+
+#### 现象
+
+```bash
+adb shell su -c 'dd if=/dev/zero of=/dev/block/by-name/modem bs=1 count=1'
+# 1+0 records in
+# 1+0 records out
+# 1 bytes copied            ← 写成功了？BBG 没生效？
+```
+
+#### 真相
+
+OnePlus 13 的分区表里**没有 `modem` 这个名字**，只有 `modem_a` / `modem_b`。
+`dd` 的 `of=` 指向不存在的路径时，内核会**新建一个普通文件**并写进去，
+所以"成功"了，但跟分区保护毫无关系。
+
+更糟的是，这个文件会留在 `/dev/block/by-name/` 里，污染目录：
+
+```bash
+adb shell su -c 'ls -l /dev/block/by-name/modem'   # -rw-r--r-- 1 root root 1 ...
+adb shell su -c 'rm -f /dev/block/by-name/modem'   # 删掉
+```
+
+#### 正确的测法
+
+见 5.2 节的"BBG 的正确测法"。核心两点：
+
+1. 用**真实存在的分区名**（`modem_a`），或者用 loop 设备
+2. 必须用 `su -c` 触发（BBG 只对 ksu / su / magisk 域生效）
+
+#### 一句话
+
+**`dd` 写成功，先确认那个路径真的是块设备。** `ls -l` 看到 `-rw-r--r--`
+就说明你写的是个普通文件。
+
+### 4.13 `ipset: inaccessible or not found` 不是内核缺功能
+
+#### 现象
+
+```bash
+adb shell su -c 'ipset create t hash:net'
+# /system/bin/sh: ipset: inaccessible or not found
+```
+
+#### 原因
+
+Android 系统镜像**不包含 `ipset` 这个命令行程序**。
+内核侧的 `CONFIG_IP_SET*` 18 项全开，`iptables -m set` 也能正常工作，
+但用户态没有对应的可执行文件。
+
+#### 怎么确认内核真的支持
+
+```bash
+# 1) 匹配器已注册（会报集合不存在，这正说明子系统在工作）
+adb shell su -c 'iptables -A INPUT -m set --match-set nosuchset src -j DROP'
+# → Set nosuchset doesn't exist.
+
+# 2) 配置项数量
+adb shell su -c 'zcat /proc/config.gz | grep -c "^CONFIG_IP_SET"'
+# → 18
+```
+
+#### 想真的用 ipset
+
+自己推一个 `ipset` 二进制到 `/data/local/tmp/`，或者用带 ipset 的
+Magisk / KSU 模块。这是用户态工具缺失，不是内核问题。
+
 ---
 
 ## 第五部分：验证方法汇总
@@ -1222,3 +1332,8 @@ adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic|
 | 24 | CRC 带 `0x` 前缀 | 判断 | 几千个假 mismatch | 归一化后比较 |
 | 25 | 门禁只查 vendor_dlkm | 判断 | 776 个假 unresolved | 三个分区都查 |
 | 26 | AVB footer `orig_size` | 致命 | fastboot 拒绝 | 同步到 `vbmeta_offset` |
+| 27 | 补丁是 CRLF 行尾 | 环境 | 全部 hunk reject | 转 LF + `.gitattributes -text` |
+| 28 | 往 `by-name/modem` 写成功 | 判断 | 误以为 BBG 失效 | 该名字不存在，会建普通文件 |
+| 29 | `ipset` 命令不存在 | 判断 | 误以为内核缺功能 | 系统没带用户态工具 |
+| 30 | 进 fastboot 后才备份 boot | 环境 | 备份必然失败 | 重启前先在 adb 里备份 |
+| 31 | 进度条分母用源码文件数 | 环境 | 进度显示 8% 卡住 | 用实测编译单元数 |
