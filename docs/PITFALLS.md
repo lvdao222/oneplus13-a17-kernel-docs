@@ -102,37 +102,53 @@ checking for clang option -fsplit-linker... no
 
 ---
 
-### 1.2 版本串多一个字符就开不了机
+### 1.2 版本串必须钉死（但原因和你想的不一样）
 
-#### 现象
+#### 先纠正一个流传很广的错误说法
 
-内核能编、能打包、门禁全 PASS，但刷进去还是卡第一屏。
+网上（包括本文档早期版本）常说：
 
-#### 原因
+> 版本串多一个字符 → vermagic 不匹配 → 模块全部加载失败 → 卡第一屏
 
-内核版本串变成了 `6.6.118-android15-8-o-4k-ge1b346b6b4f4-dirty`，
-而厂商模块的 vermagic 是 `6.6.118-android15-8-o-4k`。
+**这个因果链是错的。** 本机实测反证：
 
-模块加载时，`kernel/module/version.c` 的 `same_magic()` 会做比较：
+```text
+内核        : 6.6.118-android15-8-o-4k
+正在运行的 vendor 模块: 136 个 vermagic 为
+            6.6.118-android15-8-o-g1524d9b076be-4k
+```
+
+版本串完全不同，模块照样加载成功。
+
+#### 真正的原因
+
+`CONFIG_MODVERSIONS=y` 时，`same_magic()` **跳过第一段**：
 
 ```c
 int same_magic(const char *amagic, const char *bmagic, bool has_crcs)
 {
 	if (has_crcs) {
-		/* 有 CRC 时只跳过第一段（内核版本），后面必须完全相等 */
-		amagic += strcspn(amagic, " ");
+		amagic += strcspn(amagic, " ");   /* 跳过内核版本串 */
 		bmagic += strcspn(bmagic, " ");
 	}
-	return strcmp(amagic, bmagic) == 0;
+	return strcmp(amagic, bmagic) == 0;   /* 只比后面的 flags */
 }
 ```
 
-更要命的是 `KERNELRELEASE` 这个字符串决定了 `/lib/modules/<release>/` 的路径。
-虽然我们没改 vendor 分区，但内核自己的 `modules.dep` 查找、
-`finit_module` 的路径解析、以及部分 OPLUS 驱动都会做字符串比较。
+所以模块能不能加载，看的是**后半段 flags 一致 + `module_layout` 的 CRC 一致**，
+跟版本串首段无关。
 
-实测结论：**版本串必须逐字节等于 `6.6.118-android15-8-o-4k`**，
-多一个 `-g...` 或 `+` 都会出问题。
+#### 那为什么还要钉死版本串
+
+| 影响 | 说明 |
+| --- | --- |
+| `/lib/modules/<release>/` | `modprobe` 按这个路径找模块 |
+| vendor_boot 第一阶段 | Android 按版本串决定加载哪套模块 |
+| OPLUS 驱动 | `oplus_bsp_*` 里有字符串比较 |
+| 可辨认性 | `uname -r` 一眼看出跑的是不是自己编的 |
+
+结论：**版本串要钉成原厂值 `6.6.118-android15-8-o-4k`，这是对的；
+但"不钉就卡第一屏"的说法是错的。真正决定开机的是 `module_layout` CRC。**
 
 #### 为什么 `CONFIG_LOCALVERSION` 解决不了
 
@@ -1308,7 +1324,7 @@ adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic|
 | --- | --- | --- | --- | --- |
 | 1 | 用 Bazel 编纯 GKI 目标 | 致命 | 卡第一屏 | 从原厂 boot.img 提取 config |
 | 2 | 用宿主 clang 跑 savedefconfig | 静默 | CFI/SCS 静默丢失 | 用 prebuilts clang-r510928 |
-| 3 | 版本串带 `-g<sha>` 或 `+` | 致命 | 模块 vermagic 不匹配 | 改 `setlocalversion` 最后一行 |
+| 3 | 版本串带 `-g<sha>` 或 `+` | 静默 | 路径/驱动字符串对不上 | 改 `setlocalversion` 最后一行 |
 | 4 | `CONFIG_SYSVIPC` 直接加成员 | 致命 | task_struct 错位 | 用 KABI 槽位 6/7/8 |
 | 5 | `ANDROID_KABI_RESERVE(1)` 被占用 | 致命 | 编译冲突 | 从 2 往后找空的 |
 | 6 | `TRIM_UNUSED_KSYMS=y` | 致命 | 模块缺符号 | 设为 n |
@@ -1337,3 +1353,4 @@ adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic|
 | 29 | `ipset` 命令不存在 | 判断 | 误以为内核缺功能 | 系统没带用户态工具 |
 | 30 | 进 fastboot 后才备份 boot | 环境 | 备份必然失败 | 重启前先在 adb 里备份 |
 | 31 | 进度条分母用源码文件数 | 环境 | 进度显示 8% 卡住 | 用实测编译单元数 |
+| 32 | 以为 vermagic 决定模块能否加载 | 判断 | 归因错误 | `MODVERSIONS=y` 时只比后半段 |

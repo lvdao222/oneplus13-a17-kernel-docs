@@ -421,9 +421,39 @@ echo "6.6.118-android15-8-o-4k"
 - 保留 `CONFIG_LOCALVERSION_AUTO=y` → 会追加 `-ge1b346b6b4f4-dirty`，
   变成 `6.6.118-android15-8-o-4k-ge1b346b6b4f4-dirty`
 - 关掉 AUTO → 会追加一个 `+`，变成 `6.6.118-android15-8-o-4k+`
-- 两种情况都会让 vendor 模块的 vermagic 对不上，**模块全部加载失败，卡第一屏**
+- 这两种串都不是原厂值，**不能要**
 
-厂商模块的 vermagic 是 `6.6.118-android15-8-o-4k`，一个字符都不能多。
+**准确的原因（别被网上那些说法带偏）**：
+
+`CONFIG_MODVERSIONS=y` 时，`kernel/module/version.c` 的 `same_magic()`
+会**跳过 vermagic 的第一段**（内核版本串），只比较后面的
+`SMP preempt mod_unload modversions aarch64`：
+
+```c
+int same_magic(const char *amagic, const char *bmagic, bool has_crcs)
+{
+	if (has_crcs) {
+		amagic += strcspn(amagic, " ");
+		bmagic += strcspn(bmagic, " ");
+	}
+	return strcmp(amagic, bmagic) == 0;
+}
+```
+
+所以**版本串本身不是模块加载的判据**。本机实测就是证据：设备上有
+136 个正在运行的 vendor 模块，它们的 vermagic 是
+`6.6.118-android15-8-o-g1524d9b076be-4k`，跟内核的
+`6.6.118-android15-8-o-4k` 根本不一样，照样加载成功。
+
+那为什么还要钉死版本串？因为它影响这几件事：
+
+1. `/lib/modules/<release>/` 的路径，`modprobe` 靠它找模块
+2. Android 的 `vendor_boot` 第一阶段会按这个串决定加载哪套模块
+3. OPLUS 自己的驱动里有字符串比较（`oplus_bsp_*` 系列）
+4. 出问题时你没法一眼确认"跑的是不是我自己编的那个"
+
+**真正的开机判据是 `module_layout` 的 CRC**，不是 vermagic。
+见第 8 节的 ABI 门禁。
 
 ### 5.2 SysV IPC 的 KABI 槽位
 
