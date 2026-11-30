@@ -1,0 +1,25 @@
+# 构建产物
+out/
+backup/
+
+# 二进制
+*.img
+*.zip
+*.apk
+*.symvers
+*.ko
+
+# 临时 / 草稿
+_scratch/
+*.log
+*.rej
+*.orig
+
+# 不随仓库发布的文档
+HANDOFF.md
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
+desktop.ini
+__MACOSX/

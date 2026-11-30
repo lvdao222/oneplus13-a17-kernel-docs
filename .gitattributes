@@ -1,0 +1,12 @@
+# 统一用 LF。补丁和配置文件如果用 CRLF，
+# patch -p1 会因为行尾多一个 \r 而全部 reject。
+* text=auto eol=lf
+
+# 补丁、配置、脚本一律按二进制处理，Git 不许碰行尾
+*.patch -text
+*.cfg   -text
+*.sh    text eol=lf
+
+# 文档用 LF
+*.md    text eol=lf
+LICENSE text eol=lf

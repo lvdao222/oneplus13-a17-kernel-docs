@@ -1,0 +1,1224 @@
+# 踩坑与解决 —— OnePlus 13 Android 17 自定义内核
+
+这份文档记录**所有踩过的坑**，包括为什么踩、怎么发现、怎么解决、以后怎么避免。
+比 [BUILD.md](BUILD.md) 详细得多。BUILD 讲"怎么做"，这份讲"为什么这么做"和"做错会怎样"。
+
+分四类：
+
+1. **致命坑** —— 直接导致开不了机
+2. **静默坑** —— 不报错，但结果是错的
+3. **环境坑** —— 机器 / 工具链问题
+4. **判断坑** —— 把正常现象当成故障
+
+---
+
+## 第一部分：致命坑
+
+### 1.1 第一次尝试为什么必然失败
+
+这是整个项目最重要的一课。第一次编出来的包**不可能开机**，
+而且不是刷法问题，是内核 ABI 和设备完全不匹配。
+
+#### 现象
+
+刷入后卡在第一屏（OnePlus logo），20 分钟无进展，无 adb，无自动进 recovery。
+`fastboot flash boot` 刷原厂 boot 立刻恢复正常。
+
+#### 事后对比
+
+| 检查项 | 失败的 v1 | 设备实际 | 后果 |
+| --- | --- | --- | --- |
+| `module_layout` CRC | `0xedf6731b` | `0x4e276f37` | 1080 个模块全部拒绝加载 |
+| 符号 CRC 匹配率 | 12,779 / 24,558（52%） | — | 11,779 个不匹配 |
+| `CONFIG_CFI_CLANG` | `n` | `y` | ABI 断裂 |
+| `CONFIG_SHADOW_CALL_STACK` | `n` | `y` | ABI 断裂 |
+| `CONFIG_KASAN` | `GENERIC` | `HW_TAGS` | ABI 断裂 |
+| `CONFIG_DYNAMIC_SCS` | 缺失 | `y` | ABI 断裂 |
+| `CONFIG_UNWIND_TABLES` | 缺失 | `y` | ABI 断裂 |
+| `Image` 大小 | 51.6 MB | 36.8 MB | 带 ASAN 插桩，多出 15 MB |
+
+#### 根因 1：用 Bazel 编了纯 GKI 目标
+
+第一次用的命令是：
+
+```bash
+./tools/bazel build //common:kernel_aarch64
+```
+
+`//common:kernel_aarch64` 产出的是 **ACK 纯 GKI config**，不是 OnePlus 的 vendor config。
+它不知道 OnePlus 用了 CFI、SCS、HW_TAGS KASAN 这些加固特性。
+
+当时以为 `//msm-kernel:sun_perf_dist` 才是对的，但它"analysis 卡死"了，于是退回纯 GKI。
+后来看日志才发现：`sun_perf_dist` 其实在正常编译 UAPI headers（1063 秒），
+只是机械盘慢，不是死锁。**在正确的目标上放弃了，退到了一个错误的目标上。**
+
+而实际上，看 `msm_kernel_la.bzl` 就明白没必要死磕 perf variant：
+
+```python
+base_kernel = "//common:kernel_aarch64"
+build_boot  = False
+```
+
+perf variant 的 `build_boot=False`，**boot 里的 Image 本来就来自 common**。
+真正的问题不是目标选哪个，而是 **config 从哪来**。
+
+#### 根因 2：用宿主编译器跑 savedefconfig
+
+改完 defconfig 后，为了满足 Bazel 的 `savedefconfig does not match` 检查，
+在宿主机上跑了：
+
+```bash
+make -C common O=/tmp/xxx ARCH=arm64 savedefconfig
+```
+
+宿主机装的是 Ubuntu 自带的 clang（版本不同，也没有 Android 的补丁）。
+`savedefconfig` 内部会跑大量 `cc-option` 探测，判断编译器支持哪些特性：
+
+```
+checking for clang option -fsanitize=kernel-address... no
+checking for clang option -fsanitize=hwaddress... no
+checking for clang option -fsplit-linker... no
+```
+
+**全部失败**。于是 Kconfig 认为这些特性"编译器不支持"，把它们从 defconfig 里静默删掉：
+
+- `CONFIG_CFI_CLANG` → `n`
+- `CONFIG_SHADOW_CALL_STACK` → `n`
+- `CONFIG_KASAN_HW_TAGS` → `n`
+- `CONFIG_DYNAMIC_SCS` → `n`
+- `CONFIG_UNWIND_TABLES` → `n`
+
+**整个过程零报错、零警告。** 编译顺利通过，产物看起来完全正常。
+
+#### 教训
+
+1. **内核配置必须用目标工具链解析**。就是 `prebuilts/clang/host/linux-x86/clang-r510928`，
+   和原厂 `/proc/version` 里那个
+   `Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0`
+   一字不差。
+2. **"编译成功"没有任何意义**。必须有 ABI 门禁，否则你不知道自己编了个什么。
+3. **配置基线不要猜、不要抄别人的内核**。直接从原厂 `boot.img` 里提取，
+   那是唯一权威来源。
+
+---
+
+### 1.2 版本串多一个字符就开不了机
+
+#### 现象
+
+内核能编、能打包、门禁全 PASS，但刷进去还是卡第一屏。
+
+#### 原因
+
+内核版本串变成了 `6.6.118-android15-8-o-4k-ge1b346b6b4f4-dirty`，
+而厂商模块的 vermagic 是 `6.6.118-android15-8-o-4k`。
+
+模块加载时，`kernel/module/version.c` 的 `same_magic()` 会做比较：
+
+```c
+int same_magic(const char *amagic, const char *bmagic, bool has_crcs)
+{
+	if (has_crcs) {
+		/* 有 CRC 时只跳过第一段（内核版本），后面必须完全相等 */
+		amagic += strcspn(amagic, " ");
+		bmagic += strcspn(bmagic, " ");
+	}
+	return strcmp(amagic, bmagic) == 0;
+}
+```
+
+更要命的是 `KERNELRELEASE` 这个字符串决定了 `/lib/modules/<release>/` 的路径。
+虽然我们没改 vendor 分区，但内核自己的 `modules.dep` 查找、
+`finit_module` 的路径解析、以及部分 OPLUS 驱动都会做字符串比较。
+
+实测结论：**版本串必须逐字节等于 `6.6.118-android15-8-o-4k`**，
+多一个 `-g...` 或 `+` 都会出问题。
+
+#### 为什么 `CONFIG_LOCALVERSION` 解决不了
+
+试过三种"正规"做法，全部失败：
+
+| 尝试 | 结果 |
+| --- | --- |
+| `CONFIG_LOCALVERSION="-4k"` + `CONFIG_LOCALVERSION_AUTO=y` | `6.6.118-android15-8-o-4k-ge1b346b6b4f4-dirty` |
+| `CONFIG_LOCALVERSION="-android15-8-o-4k"` + 关掉 AUTO | `6.6.118-4k`（前缀被 `KERNELVERSION` 吃掉） |
+| 加 `localversion` 文件 | 同上，`setlocalversion` 会拼上 `-g<sha>` |
+
+原因在 `scripts/setlocalversion` 的最后一行：
+
+```sh
+echo "${KERNELVERSION}${file_localversion}${config_localversion}${LOCALVERSION}${scm_version}"
+```
+
+- `KERNELVERSION` = `6.6.118`
+- `file_localversion` = `localversion*` 文件内容（我们写 `-android15-8-o`）
+- `config_localversion` = `CONFIG_LOCALVERSION`（`-4k`）
+- `LOCALVERSION` = 环境变量（空）
+- `scm_version` = git describe 结果（`-ge1b346b6b4f4-dirty` 或 `+`）
+
+只要 `CONFIG_LOCALVERSION_AUTO=y`，`scm_version` 就一定带 git 信息。
+关掉 AUTO 则 `scm_version` 变成 `+`（因为工作区不干净）。
+把 `LOCALVERSION` 设成空串能让 `+` 消失，但 `config_localversion` 还是会被拼进去，顺序也不对。
+
+#### 最终解法
+
+直接改 `scripts/setlocalversion` 最后一行：
+
+```sh
+echo "6.6.118-android15-8-o-4k"
+```
+
+简单粗暴，但 100% 可控。**这是唯一可靠的做法**——
+原厂内核也是这么干的，所以它的 `uname -r` 才是干净的 `-o-4k`。
+
+#### 怎么验证版本串对了
+
+编完先别刷，直接查：
+
+```bash
+strings out/arch/arm64/boot/Image | grep -m3 '6.6.118'
+```
+
+应该只看到：
+
+```
+6.6.118-android15-8-o-4k
+```
+
+如果看到 `-ge1b346` 或结尾 `+`，说明没改对。
+
+---
+
+### 1.3 `CONFIG_SYSVIPC` 会让 task_struct 错位
+
+#### 现象
+
+开了 `CONFIG_SYSVIPC=y` 之后，门禁报 `module_layout` CRC 变了，
+或者能开机但一堆厂商驱动加载失败。
+
+#### 原因
+
+`struct task_struct` 是内核里最核心的结构体，**它的布局是 ABI 的一部分**。
+厂商模块（1080 个 `.ko`）在编译时，把字段偏移写死进了机器码。
+
+原厂内核里这段是：
+
+```c
+#ifdef CONFIG_SYSVIPC
+	struct sysv_sem			sysvsem;
+	struct sysv_shm			sysvshm;
+#endif
+```
+
+而原厂 `CONFIG_SYSVIPC` 是 **`n`**。所以这两个成员**根本不存在**，
+后面的字段（`last_switch_count`、各种指针等）紧挨着排。
+
+我们一开 `CONFIG_SYSVIPC=y`，这两个成员就被插进去了，
+**后面所有字段的偏移全部后移**。结果 1080 个模块按旧偏移读字段 →
+读到垃圾数据 → 各种诡异崩溃，或者干脆起不来。
+
+#### Android 的解法：KABI 预留槽位
+
+Google 早就想到了这个问题。`include/linux/android_kabi.h` 提供了：
+
+```c
+#define ANDROID_KABI_RESERVE(n)      unsigned long android_kabi_reserved##n
+#define ANDROID_KABI_USE(n, member)  union { unsigned long android_kabi_reserved##n; member; }
+```
+
+`struct task_struct` 里有 8 个这样的槽位，每个 8 字节，位置固定。
+厂商要用新字段时占用一个槽位，**结构体总大小和后面字段的偏移都不变**。
+
+#### 正确的改法
+
+```c
+	// 原位置注释掉
+	// struct sysv_sem			sysvsem;
+	// struct sysv_shm			sysvshm;
+
+	// 槽位 6/7/8 承载
+#ifdef CONFIG_SYSVIPC
+	ANDROID_KABI_USE(6, struct sysv_sem sysvsem);
+	_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(7); ANDROID_KABI_RESERVE(8), struct sysv_shm sysvshm);
+#else
+	ANDROID_KABI_RESERVE(6);
+	ANDROID_KABI_RESERVE(7);
+	ANDROID_KABI_RESERVE(8);
+#endif
+```
+
+`_ANDROID_KABI_REPLACE` 是"占两个槽位"的宏，因为 `struct sysv_shm` 超过 8 字节。
+
+#### 槽位不能乱选
+
+**`ANDROID_KABI_RESERVE(1)` 已经被 `dmabuf_info` 占用**：
+
+```c
+	ANDROID_KABI_USE(1, struct task_dma_buf_info *dmabuf_info);
+```
+
+用 1 会和它冲突，编译直接报重复定义。实际测试 6/7/8 是空的
+（2~5 也被别的东西占了）。
+
+**怎么确认哪些槽位空着**：直接看 `struct task_struct` 里现有的 `ANDROID_KABI_USE` 调用。
+
+#### 验证方法
+
+改完编出来，门禁应该 PASS，且 `module_layout` 是 `0x4e276f37`。
+如果 CRC 变了，说明结构体还是被改了，回去检查是不是还有别的地方插了成员。
+
+---
+
+### 1.4 `CONFIG_TRIM_UNUSED_KSYMS` 会让模块缺符号
+
+#### 现象
+
+门禁报一堆 `符号缺失`（unresolved），但配置看起来没问题。
+
+#### 原因
+
+`CONFIG_TRIM_UNUSED_KSYMS=y` 会让内核**只导出实际被用到的符号**。
+问题是它判断"用到"是基于**内核自己的模块**，不包括厂商那 1080 个外部模块。
+结果厂商模块需要的符号被裁掉了，加载时 `Unknown symbol xxx`。
+
+#### 解法
+
+```text
+# CONFIG_TRIM_UNUSED_KSYMS is not set
+```
+
+关掉之后，内核导出符号从 16,405 增加到 16,447（多 42 个），
+设备上能加载的模块从 693 增加到 700。
+
+#### 副作用
+
+内核体积略增（约 200 KB），可以忽略。
+
+---
+
+### 1.5 BBG 的 `BBG_BLOCK_BOOT` 会让你刷不了内核
+
+#### 现象
+
+刷了带 BBG 的内核之后，想再刷新内核，管理器提示"分区被保护，写入失败"。
+
+#### 原因
+
+BBG（Baseband Guard）是 LSM 模块，默认会保护 `boot` / `recovery` 分区。
+`CONFIG_BBG_BLOCK_BOOT=y` 时，连 root 都无法写 `boot` 分区。
+
+#### 解法
+
+```text
+CONFIG_BBG_BLOCK_BOOT=n
+CONFIG_BBG_BLOCK_RECOVERY=n
+```
+
+保留对 `modem` / `persist` / `efs` 这些真正关键分区的保护，
+放开 `boot` / `recovery`，这样管理器才能刷内核。
+
+#### 验证 BBG 真的在工作
+
+```bash
+adb shell su -c 'dd if=/dev/zero of=/dev/block/by-name/modem bs=4096 count=1'
+# 期望：dd: /dev/block/by-name/modem: Permission denied
+
+adb shell su -c 'dmesg | grep baseband_guard | tail -3'
+# 期望：baseband_guard: deny write to protected partition dev=...
+```
+
+---
+
+## 第二部分：静默坑
+
+### 2.1 `CONFIG_TCP_CONG_BBR3` 会被静默丢弃
+
+#### 现象
+
+配置里写了 `CONFIG_TCP_CONG_BBR3=y`，编译也过了，但 `out/.config` 里找不到它，
+或者设备上 `tcp_available_congestion_control` 里没有 `bbr3`。
+
+#### 原因
+
+BBRv3 的 Kconfig 定义在 `if TCP_CONG_ADVANCED` 块里面：
+
+```kconfig
+if TCP_CONG_ADVANCED
+config TCP_CONG_BBR3
+	tristate "BBRv3 TCP"
+	...
+endif
+```
+
+`CONFIG_TCP_CONG_ADVANCED=n` 时整个块被跳过，`TCP_CONG_BBR3` 这个符号
+**根本不存在**。Kconfig 遇到未知符号不会报错，直接忽略。
+
+#### 解法
+
+```text
+CONFIG_TCP_CONG_ADVANCED=y
+CONFIG_TCP_CONG_BBR3=y
+```
+
+顺序无所谓（`olddefconfig` 会处理依赖），但两个都必须有。
+
+#### 验证
+
+```bash
+grep TCP_CONG_ADVANCED out/.config   # 必须是 =y
+grep TCP_CONG_BBR3 out/.config       # 必须是 =y
+
+adb shell 'cat /proc/sys/net/ipv4/tcp_available_congestion_control'
+# 期望：reno bbr bbr3 cubic
+```
+
+#### 为什么默认拥塞控制还是 cubic
+
+`CONFIG_DEFAULT_TCP_CONG="bbr3"` 在 `out/.config` 里会被改回 `cubic`。
+这不是 bug —— Android 的 `init.rc` 会在开机时写 sysctl 覆盖它。
+想用 BBR3 就在系统里手动设：
+
+```bash
+adb shell su -c 'sysctl -w net.ipv4.tcp_congestion_control=bbr3'
+```
+
+---
+
+### 2.2 `xt_HL.c` 同时注册 TTL 和 HL，没有独立的 `xt_TTL.c`
+
+#### 现象
+
+想在 `ip6tables` 里用 `-j HL`，但开了 `CONFIG_NETFILTER_XT_TARGET_TTL` 却找不到。
+
+#### 原因
+
+IPv4 的 `TTL` 和 IPv6 的 `HL` 是同一个源文件 `net/netfilter/xt_HL.c` 注册的：
+
+```c
+static struct xt_target hl_tg_reg[] __read_mostly = {
+	{ .name = "TTL", .family = NFPROTO_IPV4, ... },
+	{ .name = "HL",  .family = NFPROTO_IPV6, ... },
+};
+```
+
+对应的 Kconfig 是 `NETFILTER_XT_TARGET_HL`（不是 `_TTL`）。
+
+#### 正确的配置
+
+```text
+CONFIG_NETFILTER_XT_TARGET_HL=y     # 提供 TTL(v4) 和 HL(v6) 两个 target
+CONFIG_NETFILTER_XT_MATCH_HL=y      # 提供 TTL(v4) 和 HL(v6) 两个 match
+CONFIG_IP_NF_TARGET_TTL=y           # 让 v4 mangle 表能用 TTL
+CONFIG_IP_NF_MATCH_TTL=y
+CONFIG_IP6_NF_TARGET_HL=y           # 让 v6 mangle 表能用 HL
+CONFIG_IP6_NF_MATCH_HL=y
+```
+
+#### 验证
+
+```bash
+adb shell su -c 'cat /proc/net/ip_tables_targets'  | grep -E 'TTL|HL'
+adb shell su -c 'cat /proc/net/ip6_tables_targets' | grep -E 'TTL|HL'
+
+adb shell su -c 'iptables  -t mangle -A POSTROUTING -j TTL --ttl-set 64'
+adb shell su -c 'ip6tables -t mangle -A POSTROUTING -j HL  --hl-set  64'
+```
+
+两条都应该成功。
+
+---
+
+### 2.3 IPv6 MASQUERADE 依赖 IPv6 NAT
+
+#### 现象
+
+`CONFIG_IP6_NF_TARGET_MASQUERADE=y` 开了，但
+`ip6tables -t nat -j MASQUERADE` 报错。
+
+#### 原因
+
+`IP6_NF_TARGET_MASQUERADE` 依赖 `IP6_NF_NAT`。后者在很多机型上是 `n`
+（Android 默认不做 IPv6 NAT，因为运营商一般直接给 v6 地址）。
+
+#### 解法
+
+```text
+CONFIG_IP6_NF_NAT=y
+CONFIG_IP6_NF_TARGET_MASQUERADE=y
+```
+
+#### 验证
+
+```bash
+adb shell su -c 'ip6tables -t nat -A POSTROUTING -s fd00::/8 -j MASQUERADE'
+# 无输出 = 成功
+```
+
+---
+
+### 2.4 ipset 要开全部子项，不能只开 `CONFIG_IP_SET`
+
+#### 现象
+
+`CONFIG_IP_SET=y` 开了，但 `ipset create foo hash:net` 报
+`Kernel error received: Operation not supported`。
+
+#### 原因
+
+`CONFIG_IP_SET` 只是框架。每种集合类型（`hash:ip`、`hash:net`、`bitmap:port` 等）
+都是独立的 Kconfig 项。
+
+#### 完整列表
+
+```text
+CONFIG_IP_SET=y
+CONFIG_IP_SET_MAX=65534
+CONFIG_IP_SET_BITMAP_IP=y
+CONFIG_IP_SET_BITMAP_IPMAC=y
+CONFIG_IP_SET_BITMAP_PORT=y
+CONFIG_IP_SET_HASH_IP=y
+CONFIG_IP_SET_HASH_IPMAC=y
+CONFIG_IP_SET_HASH_IPMARK=y
+CONFIG_IP_SET_HASH_IPPORT=y
+CONFIG_IP_SET_HASH_IPPORTIP=y
+CONFIG_IP_SET_HASH_IPPORTNET=y
+CONFIG_IP_SET_HASH_MAC=y
+CONFIG_IP_SET_HASH_NET=y
+CONFIG_IP_SET_HASH_NETIFACE=y
+CONFIG_IP_SET_HASH_NETNET=y
+CONFIG_IP_SET_HASH_NETPORT=y
+CONFIG_IP_SET_HASH_NETPORTNET=y
+CONFIG_IP_SET_LIST_SET=y
+CONFIG_NETFILTER_XT_SET=y      # 让 iptables 能用 -m set
+```
+
+#### 验证
+
+```bash
+# 1) 内核侧：确认 -m set 匹配器已注册
+adb shell su -c 'iptables -A INPUT -m set --match-set nosuchset src -j DROP'
+#    期望输出：Set nosuchset doesn't exist   ← 这正说明 ipset 子系统在工作
+
+# 2) 内核配置项数量（本内核是 18 项）
+adb shell su -c 'zcat /proc/config.gz | grep -c "^CONFIG_IP_SET"'
+```
+
+> **坑**：Android 系统镜像里**没有 `ipset` 用户态命令**。
+> 如果你直接敲 `ipset create t hash:net`，会得到
+> `/system/bin/sh: ipset: inaccessible or not found`，
+> 这**不是**内核没编进去，而是手机里没有这个程序。
+> 要用的话，自己把 `ipset` 二进制推到 `/data/local/tmp/` 再执行。
+
+---
+
+### 2.5 `savedefconfig does not match` 是 Bazel 的硬检查
+
+#### 现象
+
+用 Bazel 编译时报：
+
+```
+ERROR: savedefconfig does not match common/arch/arm64/configs/gki_defconfig
+```
+
+#### 原因
+
+Kleaf 要求 `gki_defconfig` 必须是"已经 `savedefconfig` 过"的最小形式。
+手工往里面追加 `CONFIG_xxx=y` 之后，它就不再是最小形式了。
+
+#### 解法（如果用 Bazel）
+
+```bash
+make -C common O=/tmp/sd ARCH=arm64 gki_defconfig
+make -C common O=/tmp/sd ARCH=arm64 savedefconfig
+cp /tmp/sd/defconfig common/arch/arm64/configs/gki_defconfig
+```
+
+**但这里有个陷阱**：必须用 prebuilts 的 clang，否则 `cc-option` 会失败，
+静默删掉 CFI/SCS 等配置（见 1.1 根因 2）。
+
+#### 本项目的做法
+
+**不用 Bazel**，直接用 `make O=out Image`。这样没有 `savedefconfig` 检查，
+也没有 Bazel 的 analysis 开销。
+
+---
+
+## 第三部分：环境坑
+
+### 3.1 机械盘 + 高并发 = 随机编译失败
+
+#### 现象
+
+```
+unable to rename temporary 'kernel/sched/.foo.o.tmp': No such file or directory
+```
+
+或：
+
+```
+make[3]: *** No rule to make target 'drivers/gpu/....o'. Stop.
+```
+
+#### 原因
+
+`make` 的规则是"先写 `.tmp`，再 `rename` 成正式名"。
+机械盘寻道延迟高，多个 rename 并发时会互相踩，
+导致临时文件还没写完就被改名。
+
+#### 实测数据
+
+| 并发 | 失败文件数 |
+| --- | --- |
+| `-j12` | 8 个（每次不同） |
+| `-j6` | 5 个（每次不同） |
+| `-j1` | 0 |
+
+#### 解法
+
+`-j6` + 重试循环。因为每次失败的文件不同，重试时会增量前进：
+
+```bash
+for attempt in $(seq 1 10); do
+  make -j6 Image && break
+  grep -q 'unable to rename temporary' build.log || exit 1
+done
+```
+
+**关键**：只对 rename 错误重试。如果是真实的编译错误（语法、缺符号），
+重试一万次也没用，必须立刻停。
+
+#### 根本解法
+
+换 SSD。这是唯一能让 `-j12` 稳定工作的办法。
+
+---
+
+### 3.2 WSL2 的 dpkg 中断
+
+#### 现象
+
+```
+E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem.
+```
+
+#### 原因
+
+上次 `apt install` 被中断（WSL 关闭、Ctrl+C、磁盘满）。
+
+#### 解法
+
+```bash
+sudo dpkg --configure -a
+sudo apt install -f
+```
+
+然后重新装你要的东西。
+
+---
+
+### 3.3 解 `vendor_boot.img` 需要 lz4 legacy 格式
+
+#### 现象
+
+```bash
+lz4 -d vendor_ramdisk.bin out.cpio
+# 报错：Unrecognized header
+```
+
+#### 原因
+
+Android 的 `vendor_boot` ramdisk 用的是 **lz4 legacy** 格式
+（magic `0x184C2102`），不是标准 lz4 frame（magic `0x184D2204`）。
+
+#### 解法
+
+Ubuntu 的 `lz4` 命令能自动识别：
+
+```bash
+lz4 -d -c vendor_ramdisk.bin > out.cpio
+```
+
+还不行就用 `-l` 强制 legacy：
+
+```bash
+lz4 -d -l -c vendor_ramdisk.bin > out.cpio
+```
+
+---
+
+### 3.4 `system_dlkm.img` 是 erofs，不是 ext4
+
+#### 现象
+
+```bash
+debugfs -R "rdump /lib/modules ." system_dlkm.img
+# 报错：Bad magic number in super-block
+```
+
+#### 原因
+
+`system_dlkm` 从 Android 13 开始改用 **erofs**（只读压缩文件系统），
+`vendor_dlkm` 还是 ext4。
+
+#### 解法
+
+```bash
+sudo apt install -y erofs-utils
+fsck.erofs --extract=/tmp/out system_dlkm.img
+```
+
+`fsck.erofs` 名字里带 `fsck`，但 `--extract` 是解包功能，不检查完整性。
+
+---
+
+### 3.5 `git ls-remote` 超时但仓库本身是好的
+
+#### 现象
+
+```bash
+git ls-remote https://github.com/xxx/yyy refs/heads/zzz
+# 卡 60 秒后返回空
+```
+
+但浏览器打开仓库页面正常。
+
+#### 原因
+
+- 网络到 GitHub 的 git 协议被限速
+- 或者仓库地址本身错了（404 时 git 会重试，表现为超时）
+
+#### 排查顺序
+
+```bash
+# 1. 先看仓库页面是否存在
+curl -o /dev/null -w '%{http_code}\n' https://github.com/owner/repo
+
+# 2. 再看分支列表
+git ls-remote --heads https://github.com/owner/repo
+
+# 3. 如果 2 能通但 1 不通，说明分支名写错了
+```
+
+**本项目实际踩到的**：`Numbersf/BakaSU` 分支 `BakaSU` 已 404，
+真实地址是 `Baka-SU/BakaSU` 分支 `main`。网上很多老教程还是旧地址。
+
+---
+
+### 3.6 复制 BakaSU 时把 `.git` 也带走了
+
+#### 现象
+
+编译日志里出现：
+
+```
+-- BakaSU version code: 30700
+```
+
+而不是预期的 `35257`。管理器装好后提示内核版本不匹配。
+
+#### 原因
+
+`cp -a /tmp/bakasu/kernel/. "$KSU/"` 会把 `.git` 目录一起复制。
+上游 `Kbuild` 里有：
+
+```make
+LOCAL_GIT_EXISTS := $(shell test -e $(KSU_SRC)/../.git && echo 1 || echo 0)
+KSU_LOCAL_VERSION := $(shell cd $(KSU_SRC); git rev-list --count HEAD)
+KSU_VERSION := $(shell expr 30000 + $(KSU_LOCAL_VERSION) + 700)
+```
+
+复制进来的 `.git` 是浅克隆，`rev-list --count HEAD` 返回 0，
+于是 `KSU_VERSION = 30000 + 0 + 700 = 30700`。
+
+#### 解法
+
+```bash
+rm -rf "$KSU/.git"
+```
+
+然后把 `Kbuild` 里的版本号写死（见 BUILD.md 3.5）。
+
+---
+
+## 第四部分：判断坑（正常现象，别当故障）
+
+### 4.1 `WARNING at mm/page_alloc.c:3101`
+
+#### 长什么样
+
+```
+[    3.05] WARNING: CPU: 0 PID: 1 at mm/page_alloc.c:3101 get_page_from_freelist+0x...
+```
+
+#### 是什么
+
+厂商 `camera.ko` 在 probe 时用 `__GFP_NOFAIL` 申请 order>1 的大块内存。
+内核的 `get_page_from_freelist` 有个 `WARN_ON_ONCE` 检查这个组合
+（因为 `__GFP_NOFAIL` + 大块分配容易导致 OOM 死等）。
+
+#### 要不要管
+
+**不用管**。这是 `WARN_ON_ONCE`（只打一次），不是 Oops。
+
+判断标准：
+
+| 关键字 | 严重程度 |
+| --- | --- |
+| `WARNING:` | 诊断信息，系统继续跑 |
+| `Unable to handle kernel` | 真 Oops，进程被杀 |
+| `Internal error` | 真故障 |
+| `Kernel panic` | 系统崩了 |
+| `BUG:` | 内核逻辑错误 |
+
+#### 验证
+
+```bash
+adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic"'
+# 期望：0
+adb shell 'dumpsys media.camera | head -5'
+# 相机服务正常
+```
+
+---
+
+### 4.2 `Unbalanced IRQ 425 wake disable`
+
+#### 长什么样
+
+```
+[   17.4] WARNING: CPU: 3 PID: 1234 at kernel/irq/manage.c:... Unbalanced IRQ 425 wake disable
+```
+
+#### 是什么
+
+`qca_cld3`（高通 WiFi 驱动）的 wake 中断计数不配对。
+这是高通驱动的已知现象，原厂内核也会打。
+
+#### 要不要管
+
+**不用管**。WiFi 功能正常（实测 ping 223.5.5.5，20-28ms，0% 丢包）。
+
+---
+
+### 4.3 `cpudmof` 8 个 kthread 常驻 D 状态
+
+#### 长什么样
+
+```
+[  121.83] oplus_bsp_dfr_hung_task_enhance: INFO: task cpudmof/2:1080 blocked for more than 60 seconds.
+           qcom_dmof_kthread_fn+0x150/0x2dc [qti_dmof_scmi]
+```
+
+`ps` 里能看到 `cpudmof/0` 到 `cpudmof/7` 八个线程，状态全是 `D`（不可中断睡眠）。
+
+#### 是什么
+
+高通 DMOF（Dynamic Margin Optimization Framework）的 SCMI 驱动，
+**设计上就是阻塞等待固件事件**。常驻 `D` 状态是正常的。
+
+#### 为什么触发 hung_task
+
+原厂 config 就是 `CONFIG_DETECT_HUNG_TASK=y` + `DEFAULT_HUNG_TASK_TIMEOUT=120`。
+120 秒没被唤醒就打印 INFO。这在高通平台上是常态。
+
+#### 要不要关 `DETECT_HUNG_TASK`
+
+**绝对不要**。关了会失去真正的死锁检测能力
+（真的驱动卡死你也不会知道）。
+
+正确做法：无视它。因为：
+
+- 只触发 `INFO`，不是 `panic`（`BOOTPARAM_HUNG_TASK_PANIC` 没开）
+- `qti_dmof_scmi` 是 vendor_dlkm 里的原厂模块，没被修改
+- 系统功能全部正常
+
+---
+
+### 4.4 `/sys/kernel/sched_penalty/` 不是 HMBIRD 的
+
+#### 踩坑经过
+
+看到 `/sys/kernel/sched_penalty/parameters/{fps, penalty_headroom, target_pid}`
+这三个参数，以为是 HMBIRD 调度的开关，写了半天文档。
+
+#### 实际
+
+这三个参数属于 **OPLUS 另一套 `sched_penalty` 机制**
+（`kernel/sched/` 下的独立代码），和 HMBIRD 没关系。
+
+**HMBIRD 的接口全部在 `/proc/hmbird_sched/` 下**，一共 32 个节点。
+
+#### 验证方法
+
+```bash
+adb shell su -c 'ls /proc/hmbird_sched/'
+# 应该看到 32 个文件，包括 scx_enable, hmbird_stats, slim_walt_ctrl 等
+
+adb shell su -c 'cat /proc/hmbird_sched/scx_enable'
+# 0（默认不接管调度）
+```
+
+---
+
+### 4.5 HMBIRD 默认 `scx_enable=0` 不是 bug
+
+#### 现象
+
+编译进去了，`/proc/hmbird_sched/` 也在，但 `scx_enable=0`，
+`hmbird_stats` 全是 0，看起来"没在工作"。
+
+#### 原因
+
+HMBIRD 是 OPLUS 的**按需启用**调度框架。SCX 类挂在核心里，
+由 vendor 的 `oplus_bsp_sched_ext.ko` / `oplus_bsp_game_opt.ko`
+在需要时（游戏、重载场景）写 `scx_enable=1` 接管。
+
+平时保持 0 是**设计行为**，不是编译错误。
+
+#### 怎么验证它真的能用
+
+```bash
+adb shell su -c 'echo 1 > /proc/hmbird_sched/scx_enable'
+adb shell su -c 'dmesg | tail -5'
+# 期望：<hmbird_sched>:hmbird enabled finished
+
+adb shell su -c 'echo 0 > /proc/hmbird_sched/scx_enable'
+# 期望：<hmbird_sched>:hmbird disabled finished
+```
+
+#### 怎么确认编译进去了
+
+```bash
+strings out/arch/arm64/boot/Image | grep -c hmbird
+# 期望：100+（实测 140 处）
+
+nm out/vmlinux | grep -c hmbird
+# 期望：176 个符号
+```
+
+---
+
+### 4.6 `toybox unshare` 不支持 `--mnt` / `--time`
+
+#### 现象
+
+```bash
+adb shell su -c 'unshare --mnt --time /bin/sh'
+# 报错：unshare: Unknown option '--mnt'
+```
+
+以为内核缺命名空间。
+
+#### 实际
+
+Android 用的是 **toybox** 版 `unshare`，功能比 util-linux 的少，
+只支持 `-i -m -n -p -u -U`，不支持长选项。
+
+#### 验证内核命名空间是完整的
+
+```bash
+adb shell su -c 'ls /proc/self/ns/'
+# 应该看到：cgroup ipc mnt net pid pid_for_children time time_for_children user uts
+```
+
+10 个全在就说明内核支持。
+
+---
+
+### 4.7 `module_layout` CRC 比较必须去掉 `0x` 前缀
+
+#### 现象
+
+门禁报 4,709 个 CRC mismatch，但配置明明是对的。
+
+#### 原因
+
+两个来源的格式不同：
+
+| 来源 | 格式 |
+| --- | --- |
+| `vmlinux.symvers` | `0x4e276f37<TAB>module_layout<TAB>vmlinux<TAB>EXPORT_SYMBOL` |
+| 模块 `__versions` 段 | 裸 4 字节小端整数 `37 6f 27 4e` |
+
+直接字符串比较 `0x4e276f37` vs `4e276f37` 当然不等。
+
+#### 解法
+
+```python
+crc = p[0].strip().lower()
+if crc.startswith('0x'):
+    crc = crc[2:]
+crc = crc.zfill(8)
+```
+
+---
+
+### 4.8 门禁只查 `vendor_dlkm` 会漏 776 个符号
+
+#### 现象
+
+只拿 `vendor_dlkm` 的 464 个模块做门禁，报大量 `unresolved`：
+
+```
+ipc_log_string                x47
+qcom_smem_get                 x31
+panel_event_notifier_register x12
+```
+
+但这些符号明明在原厂内核里是有的。
+
+#### 原因
+
+开机加载 1080 个模块，分三处：
+
+| 分区 | 数量 |
+| --- | --- |
+| `vendor_boot` 的 ramdisk | 520 |
+| `vendor_dlkm` | 464 |
+| `system_dlkm` | 96 |
+
+`smem.ko`（导出 `qcom_smem_get`）、`qcom_ipc_logging.ko`（导出 `ipc_log_string`）
+都在 **ramdisk** 里。只查 `vendor_dlkm` 当然找不到它们。
+
+#### 解法
+
+门禁必须：
+
+1. 合并三个分区的**全部模块导出符号**成一张表
+2. 用这张表判断"未解析符号"
+
+---
+
+### 4.9 AVB footer 的 `orig_size` 必须等于 `vbmeta_offset`
+
+#### 现象
+
+重打包的 boot.img 刷进去后，fastboot 报
+`FAILED (remote: 'Error verifying the received boot image')`，
+或者刷成功但开机失败。
+
+#### 原因
+
+Android boot.img 的结构：
+
+```
+[header 4096B][kernel][padding][vbmeta][padding][AVB footer 64B]
+```
+
+AVB footer 里有几个关键字段：
+
+| 偏移 | 字段 | 含义 |
+| --- | --- | --- |
+| 12 | `original_image_size` | 原始镜像总大小（不含 footer） |
+| 20 | `vbmeta_offset` | vbmeta 结构的位置 |
+| 28 | `vbmeta_size` | vbmeta 的大小 |
+
+换内核后 kernel 段变长，`vbmeta_offset` 必须跟着变。
+而且 **`original_image_size` 必须等于 `vbmeta_offset`**，
+否则 AVB 校验会认为镜像被截断。
+
+#### 解法
+
+```python
+new_vb_off = PAGE + kpad                        # 新内核对齐后的偏移
+struct.pack_into('>Q', foot, 12, new_vb_off)    # original_image_size
+struct.pack_into('>Q', foot, 20, new_vb_off)    # vbmeta_offset
+struct.pack_into('>Q', foot, 28, vb_sz)         # vbmeta_size
+```
+
+最后补齐到分区大小 `100,663,296` 字节。
+
+#### 注意
+
+vbmeta 的**内容**还是原厂的，签名对新内核无效。
+但设备是 `verifiedbootstate=orange`（已解锁），bootloader 不校验 boot 分区，
+所以能启动。这是解锁设备的正常路径。
+
+**锁定 bootloader 的状态下，这个镜像一定会被拒绝。**
+
+---
+
+### 4.10 AK3 只能改 boot，不要碰其他分区
+
+#### 设计决定
+
+`anykernel.sh` 里：
+
+```sh
+BLOCK=boot
+```
+
+只换 boot 里的 kernel，**不改** `dtbo` / `vendor_boot` /
+`vendor_dlkm` / `system_dlkm`。
+
+#### 为什么
+
+- `vendor_boot` 里的 ramdisk 包含第一阶段模块（520 个），和原厂 kernel 配套
+- `dtbo` 是设备树覆盖，和硬件版本绑定
+- `vendor_dlkm` / `system_dlkm` 的模块靠 vermagic + CRC 匹配内核
+
+只换 kernel、其他全保持原厂，是**风险最小**的做法。
+
+#### 什么时候需要改别的
+
+只有当你**改了内核的 ABI**（比如改了 `struct task_struct` 但没用 KABI 槽位），
+才需要重新编译所有 vendor 模块。本项目通过 KABI 槽位避免了这一点。
+
+---
+
+## 第五部分：验证方法汇总
+
+### 5.1 刷前必须做的三项检查
+
+```bash
+# 1. 版本串
+strings out/arch/arm64/boot/Image | grep -m1 '6.6.118'
+# 必须是 6.6.118-android15-8-o-4k，不能有 -g 或 +
+
+# 2. ABI 门禁
+bash abi-gate.sh out/vmlinux.symvers /tmp/mods
+# 必须 PASS，1080/1080，module_layout = 0x4e276f37
+
+# 3. 镜像结构
+python3 - <<'PY'
+import struct
+d = open('boot-new.img','rb').read()
+print('总大小  :', len(d), '（应为 100663296）')
+print('magic   :', d[:8])
+print('kernel  :', struct.unpack('<I', d[8:12])[0])
+print('footer  :', d[-64:-60], '（应为 AVBf）')
+orig = struct.unpack('>Q', d[-64+12:-64+20])[0]
+vboff= struct.unpack('>Q', d[-64+20:-64+28])[0]
+print('orig_sz :', orig)
+print('vb_off  :', vboff)
+print('两者相等:', orig == vboff)
+PY
+```
+
+### 5.2 刷后功能验收（主动触发，不是只看配置）
+
+光看 `/proc/config.gz` 说明不了问题。必须**主动触发**每个功能：
+
+| 功能 | 验证命令 | 期望 |
+| --- | --- | --- |
+| BBG | 见下方"BBG 的正确测法" | `Operation not permitted` + dmesg 有 deny 记录 |
+| BBG LSM | `cat /sys/kernel/security/lsm` | 含 `baseband_guard` |
+| ipset | `su -c 'iptables -A INPUT -m set --match-set nosuchset src -j DROP'` | `Set nosuchset doesn't exist`（= 子系统在工作） |
+| ip6 NAT | `su -c 'ip6tables -t nat -A POSTROUTING -j MASQUERADE'` | 成功 |
+| TTL | `su -c 'iptables -t mangle -A POSTROUTING -j TTL --ttl-set 64'` | 成功 |
+| HL | `su -c 'ip6tables -t mangle -A POSTROUTING -j HL --hl-set 64'` | 成功 |
+| BBR3 | `su -c 'sysctl -w net.ipv4.tcp_congestion_control=bbr3'` | 成功 |
+| BBR3 列表 | `cat /proc/sys/net/ipv4/tcp_available_congestion_control` | 含 `bbr3` |
+| ntsync | 跑 `tools/ntsync_test` | 返回有效 fd |
+| 命名空间 | `ls /proc/self/ns/` | 10 个全在 |
+| HMBIRD | `echo 1 > /proc/hmbird_sched/scx_enable` | dmesg 出现 `enabled finished` |
+| SUSFS | `su -c 'cat /proc/self/attr/current'` | `u:r:ksu:s0` |
+
+#### BBG 的正确测法（别踩这个假阳性坑）
+
+**错误测法**：
+
+```bash
+adb shell su -c 'dd if=/dev/zero of=/dev/block/by-name/modem bs=1 count=1'
+# 输出：1 bytes copied
+```
+
+看到成功就以为 BBG 没生效？**其实是被测对象错了。**
+OnePlus 13 的 by-name 目录里**没有 `modem` 这个名字**，
+只有 `modem_a` / `modem_b`。`dd` 的 `of=` 指向一个不存在的路径时，
+内核会在 `/dev/block/by-name/` 下**新建一个普通文件**并写进去，
+这跟分区保护毫无关系。而且这个误建的文件会污染 by-name 目录，
+测完要删掉：
+
+```bash
+adb shell su -c 'ls -l /dev/block/by-name/modem && rm -f /dev/block/by-name/modem'
+```
+
+**正确测法 A（最安全，推荐）**——用 loop 设备：
+
+```bash
+adb shell su -c 'dd if=/dev/zero of=/data/local/tmp/t.img bs=1M count=4'
+adb shell su -c 'L=$(losetup -f --show /data/local/tmp/t.img); echo $L; echo $L > /data/local/tmp/loop'
+adb shell su -c 'dd if=/dev/zero of=$(cat /data/local/tmp/loop) bs=1 count=1 conv=notrunc'
+# 期望：dd: ... write error: Operation not permitted
+adb shell su -c 'dmesg | grep baseband_guard | tail -2'
+# 期望：baseband_guard: deny write to protected partition dev=7:xxx path=/dev/block/loopXX ...
+adb shell su -c 'losetup -d $(cat /data/local/tmp/loop); rm -f /data/local/tmp/t.img /data/local/tmp/loop'
+```
+
+**正确测法 B（真实分区，零风险，证据最硬）**——写到"分区末尾再往后一个扇区"：
+
+```bash
+# modem_a 大小 367001600 = 716800 个 512B 扇区，seek 到 716800 就是越界
+adb shell su -c 'dd if=/dev/zero of=/dev/block/by-name/modem_a bs=512 count=1 seek=716800 conv=notrunc'
+# 期望：dd: ... write error: Operation not permitted     ← BBG 拦下来了
+
+# 对照：boot_a 在 allowlist 里，同样的越界写不会被 BBG 拦，只会越界
+adb shell su -c 'dd if=/dev/zero of=/dev/block/by-name/boot_a bs=512 count=1 seek=196608 conv=notrunc'
+# 期望：dd: ... write error: No space left on device     ← 说明 BBG 放行了
+```
+
+两种情况都**不会写入任何字节**：BBG 生效时在 write 前就返回 `EPERM`；
+BBG 不拦时内核也会因为越界返回 `ENOSPC`。这是唯一能"证明 BBG 真的在拦"
+又完全不动数据的测法。实测输出：
+
+```text
+modem_a : write error: Operation not permitted      ← 被 BBG 拒绝
+boot_a  : write error: No space left on device      ← 被 BBG 放行
+dmesg   : baseband_guard: deny write to protected partition dev=8:70
+          path=/dev/block/sde6 pid=3909 comm=dd
+```
+
+> 注意 1：BBG 的拦截点在 `file_permission` 的 **write** 上，不在 `open` 上。
+> 所以"能不能打开"测不出来，必须真的发起一次写。
+>
+> 注意 2：BBG 只对 **ksu / su / magisk 域**生效
+> （`current_process_trusted()` 为假时直接放行）。
+> 必须用 `su -c` 触发，用普通 `adb shell`（shell 域）测是测不出来的。
+
+### 5.3 稳定性测试
+
+```bash
+# 8 线程满核 40 秒
+adb shell 'for i in 1 2 3 4 5 6 7 8; do (while :; do :; done) & done; sleep 40; kill %1 %2 %3 %4 %5 %6 %7 %8'
+
+# 检查真故障计数
+adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic|soft lockup|RCU stall"'
+# 期望：0
+```
+
+实测：CPU 峰值 50.7°C，GPU 45.5°C，0 故障，loadavg 正常回落。
+
+---
+
+## 第六部分：一张表总结所有坑
+
+| # | 坑 | 类型 | 后果 | 关键动作 |
+| --- | --- | --- | --- | --- |
+| 1 | 用 Bazel 编纯 GKI 目标 | 致命 | 卡第一屏 | 从原厂 boot.img 提取 config |
+| 2 | 用宿主 clang 跑 savedefconfig | 静默 | CFI/SCS 静默丢失 | 用 prebuilts clang-r510928 |
+| 3 | 版本串带 `-g<sha>` 或 `+` | 致命 | 模块 vermagic 不匹配 | 改 `setlocalversion` 最后一行 |
+| 4 | `CONFIG_SYSVIPC` 直接加成员 | 致命 | task_struct 错位 | 用 KABI 槽位 6/7/8 |
+| 5 | `ANDROID_KABI_RESERVE(1)` 被占用 | 致命 | 编译冲突 | 从 2 往后找空的 |
+| 6 | `TRIM_UNUSED_KSYMS=y` | 致命 | 模块缺符号 | 设为 n |
+| 7 | `BBG_BLOCK_BOOT=y` | 致命 | 刷不了内核 | 设为 n |
+| 8 | `TCP_CONG_BBR3` 被静默丢弃 | 静默 | 没有 bbr3 | 同时开 `TCP_CONG_ADVANCED` |
+| 9 | `xt_TTL.c` 不存在 | 静默 | 找不到 TTL | 用 `NETFILTER_XT_TARGET_HL` |
+| 10 | IPv6 MASQUERADE 缺 NAT | 静默 | 规则加不上 | 同时开 `IP6_NF_NAT` |
+| 11 | ipset 只开 `CONFIG_IP_SET` | 静默 | 集合类型不支持 | 开全部子项 |
+| 12 | 机械盘 `-j12` | 环境 | 随机编译失败 | `-j6` + 重试 |
+| 13 | dpkg 中断 | 环境 | apt 装不了 | `dpkg --configure -a` |
+| 14 | vendor_boot 用 lz4 legacy | 环境 | 解不开 | `lz4 -d -c` |
+| 15 | system_dlkm 是 erofs | 环境 | debugfs 打不开 | `fsck.erofs --extract` |
+| 16 | `Numbersf/BakaSU` 已 404 | 环境 | clone 失败 | 用 `Baka-SU/BakaSU` main |
+| 17 | 复制 BakaSU 带走了 `.git` | 环境 | 版本号算错 | `rm -rf .git` + 写死 |
+| 18 | `camera.ko` 的 WARNING | 判断 | 误以为坏了 | 无视（WARN_ON_ONCE） |
+| 19 | `Unbalanced IRQ` | 判断 | 误以为坏了 | 无视（qca_cld3 已知） |
+| 20 | `cpudmof` 常驻 D 状态 | 判断 | 误以为死锁 | 无视，别关 HUNG_TASK |
+| 21 | `sched_penalty` 不是 HMBIRD | 判断 | 找错节点 | HMBIRD 在 `/proc/hmbird_sched/` |
+| 22 | HMBIRD 默认 `scx_enable=0` | 判断 | 误以为没编进去 | 手动写 1 验证 |
+| 23 | toybox `unshare` 限制 | 判断 | 误以为缺命名空间 | 看 `/proc/self/ns/` |
+| 24 | CRC 带 `0x` 前缀 | 判断 | 几千个假 mismatch | 归一化后比较 |
+| 25 | 门禁只查 vendor_dlkm | 判断 | 776 个假 unresolved | 三个分区都查 |
+| 26 | AVB footer `orig_size` | 致命 | fastboot 拒绝 | 同步到 `vbmeta_offset` |
