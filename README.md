@@ -11,7 +11,7 @@
 | 内核版本串 | `6.6.118-android15-8-o-4k` |
 | KMI 代次 | generation 8（`android15-8`） |
 | 源码基线 | `OnePlusOSS/kernel_manifest`，分支 `oneplus/sm8750`，清单 `oneplus_13_b.xml` |
-| Root 方案 | BakaSU built-in（`KSU_VERSION = 35257`） |
+| Root 方案 | BakaSU built-in（`KSU_VERSION = 30700 + 提交数`，当前 CI 为 35292） |
 | 验证状态 | **已刷入真机，正常开机，六个功能逐项触发验证通过** |
 
 ---
@@ -29,12 +29,48 @@
 | 内容 | 位置 |
 | --- | --- |
 | 6 个功能补丁 | `patches/*.patch` |
-| SUSFS 新增源文件 | `patches/susfs4ksu/` |
+| SUSFS 新增源文件（v2.4.0） | `patches/susfs4ksu/` |
 | 7 个配置片段 | `patches/config/*.cfg` |
 | 每个补丁的来源与许可 | [`patches/README.md`](patches/README.md) |
 
 三个关键工具（解厂商模块、ABI 门禁、重打包 boot.img）的完整源码
 贴在 BUILD.md 的**附录 A / B / C**，复制出来就能跑，不依赖本仓库其他文件。
+
+### 版本策略（重要）
+
+**管理器 APK 和内核驱动必须来自同一个 commit。** 两边的版本号公式完全相同：
+
+```
+版本号 = 30700 + git rev-list --count HEAD
+```
+
+所以"最新内核 + 旧管理器"一定会提示版本不匹配。正确做法是找 BakaSU 在 GitHub 上
+**最近一次成功的 `build-manager` CI**，用它的 `head_sha` 编内核、用它的
+`Manager-release` 产物做 APK。一次 CI = 一对配套的内核和管理器。
+
+`SUSFS` 同理：默认拉上游最新（当前 `v2.4.0`），补丁打不上才往回退，
+退回 3 版仍不行才用本仓库的快照。详见 [PITFALLS.md 3.7](docs/PITFALLS.md)。
+
+回退分三个阶段，比"拉最新"多两道保险：
+
+| 阶段 | 触发条件 | 动作 |
+| --- | --- | --- |
+| 1 | `patch --dry-run` 不通过 | `HEAD~1`，最多 `SUSFS_MAX_ROLLBACK` 次 |
+| 2 | 补丁能打但**编不过** | 继续 `HEAD~1` |
+| 3 | 上游全退完仍不行 | 用 `patches/` 里的快照 |
+
+阶段 1 的 dry-run 是"一个字节都不写"的预演；真打中途失败会把这次改过的
+文件还原（`git checkout` + 删除新建文件 + 清 `.rej`），保证下一轮是干净树。
+没有这一步，回退时会不停地在脏树上重打，看起来"每一版都打不上"。
+
+对应开关在 `build/config.sh`：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `SUSFS_SOURCE` | `latest` | `latest` 跟上游 / `pinned` 只用快照 |
+| `SUSFS_USE_DEV` | `0` | 1 = 用 `-dev` 分支 |
+| `SUSFS_COMMIT` | 空 | 填哈希就锁死 |
+| `SUSFS_MAX_ROLLBACK` | `3` | 最多往回退几版 |
 
 > 构建 / 刷入的一键脚本不在这个仓库里，随交付目录单独提供。
 > 本文档只讲**原理和手工步骤**，照着做完全不需要那些脚本。

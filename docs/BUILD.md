@@ -200,21 +200,54 @@ BakaSU 是 KernelSU 的一个分支，提供 root 和模块管理。它不在 On
 
 ```bash
 cd /work/oneplus13
-git clone https://github.com/Baka-SU/BakaSU.git -b main --depth=1 /tmp/bakasu
-cd /tmp/bakasu && git fetch --depth=1 origin 516d3e87fbc986ccefdde2c2765f1700612441a9
-git checkout 516d3e87fbc986ccefdde2c2765f1700612441a9
+# blobless clone：拿到完整提交历史，但不下文件内容，约 30 秒
+git clone --filter=blob:none https://github.com/Baka-SU/BakaSU.git /work/bakasu-mirror
 ```
 
 > 仓库地址是 `Baka-SU/BakaSU`，分支 `main`。
 > 网上有些教程写 `Numbersf/BakaSU` + 分支 `BakaSU`，那是**旧地址，现在 404**。
+
+**为什么要完整历史，而不是 `--depth=1`：**
+
+`KSU_VERSION = 30700 + 提交数`。用 `--depth=1` 克隆，提交数永远是 1，
+算出来是 30701 —— 和管理器差了三万多个版本号，管理器会直接报版本不匹配。
+
+必须能 `git rev-list --count HEAD` 数到全部 4592 个提交。`--filter=blob:none`
+只跳过文件内容，提交历史是完整的，体积还小。
+
+### 3.1b 选哪一次提交：跟最新成功的 CI 走
+
+管理器 APK 和内核驱动**必须来自同一个 commit**。做法：
+
+```bash
+# 看 main 上最近成功的 build-manager CI
+gh api "repos/Baka-SU/BakaSU/actions/workflows/build-manager.yml/runs?branch=main&status=success&event=push&per_page=5" \
+  --jq '.workflow_runs[] | [.id, .head_sha, .created_at] | @tsv'
+```
+
+输出第一行就是最新一次。它的 `head_sha` 就是你要 checkout 的 commit，
+它的 `id` 就是要去下载 APK 的 run。两边同源，版本号必然一致。
+
+```bash
+cd /work/bakasu-mirror
+git checkout 6a9851e06ef5173af3f9b4c22231817bec5bb828
+git rev-list --count HEAD      # → 4592
+git describe --tags --always --abbrev=0   # → v4.2.0-rc3
+```
+
+如果这次 CI 的代码编译内核失败，就往回退一个 run（`933b5cba`、`fad39fbe`…），
+重新算版本号。`build/build.sh` 会自动做这件事，最多退 5 次。
 
 ### 3.2 复制进内核树
 
 ```bash
 KSU=/work/oneplus13/kernel_platform/common/drivers/kernelsu
 mkdir -p "$KSU"
-cp -a /tmp/bakasu/kernel/. "$KSU/"
-cp -a /tmp/bakasu/uapi "$KSU/uapi"
+# 用 archive 导出，比 cp -a 干净（不会带 .git，也不会带工作区改动）
+git -C /work/bakasu-mirror archive 6a9851e06ef5173af3f9b4c22231817bec5bb828 kernel uapi \
+  | tar -x -C /tmp/bakasu-export
+cp -a /tmp/bakasu-export/kernel/. "$KSU/"
+cp -a /tmp/bakasu-export/uapi "$KSU/uapi"
 ```
 
 ### 3.3 删掉 `.git`
@@ -267,10 +300,10 @@ KSU_COMMIT_SHA := $(shell cd $(KSU_SRC); $(GIT_BIN) rev-parse --short=8 HEAD ...
 KSU_SRC := $(srctree)/$(src)
 
 LOCAL_GIT_EXISTS := 1
-KSU_LOCAL_VERSION := 0
-KSU_VERSION := 35257
+KSU_LOCAL_VERSION := 4592
+KSU_VERSION := 35292
 KSU_TAG_NAME := v4.2.0-rc3
-KSU_COMMIT_SHA := 516d3e87
+KSU_COMMIT_SHA := 6a9851e0
 KSU_BRANCH_NAME := main
 ```
 
@@ -289,8 +322,14 @@ KSU_COMMIT_SHA := ...
 endif
 ```
 
-`KSU_VERSION := 35257` 对应 `v4.2.0-rc3-86-g516d3e87`。这个数字必须和管理器版本对得上，
-否则管理器会拒绝工作。
+**`KSU_VERSION` 的算法是 `30700 + 提交数`，不是随便填的常数。**
+`35292` = `30700 + 4592`，对应 `v4.2.0-rc3` 的 `6a9851e0`。
+
+这个数字**必须**和你要装的管理器 APK 的 `versionCode` 完全一致，否则管理器首页会提示
+`require_kernel_version` / `require_manager_version`。
+
+> 正确做法不是手抄常数，而是让脚本从 commit 算出来（见 3.8）。
+> 手抄数字在你换 commit 的那一刻就过期了。
 
 ### 3.6 挂进 Kbuild
 
@@ -323,15 +362,52 @@ PATCHES=/work/oneplus13-baka/release/patches
 ### 4.1 SUSFS（隐藏 root 痕迹）
 
 ```bash
-patch -p1 -F 3 --forward < $PATCHES/50_add_susfs_in_gki-android15-6.6.patch
-cp -a $PATCHES/susfs4ksu/fs/. fs/
-cp -a $PATCHES/susfs4ksu/include/linux/. include/linux/
+cd /work && git clone --depth=20 -b gki-android15-6.6 \
+  https://gitlab.com/simonpunk/susfs4ksu.git
+
+cd /work/oneplus13/kernel_platform/common
+S=/work/susfs4ksu/kernel_patches
+patch -p1 -F 3 --forward < $S/50_add_susfs_in_gki-android15-6.6.patch
+cp -a $S/fs/. fs/
+cp -a $S/include/linux/. include/linux/
 ```
 
 `susfs4ksu` 的 `fs/susfs.c` 和 `include/linux/susfs*.h` 是**新增文件**，不在 patch 里，
 必须单独复制。
 
 上游：`simonpunk/susfs4ksu`，分支 `gki-android15-6.6`。
+
+**默认拉最新，打不上才回退。** 这是云端编译的行为，也是脚本的行为：
+
+1. clone 上游最新，先 `patch --dry-run`（一个字节都不写）
+2. dry-run 过了才真打；真打中途失败会**把这次改过的文件还原**，不留半成品
+3. 打不上就 `git checkout HEAD~1` 再试，最多退 `SUSFS_MAX_ROLLBACK`（默认 3）次
+4. 编译阶段如果发现"补丁能打但编不过"，还会继续往回退
+5. 全都打不上，才用 `release/patches/` 里快照的那一版；快照也打不上就硬失败
+
+对应 `build/config.sh` 的开关：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `SUSFS_SOURCE` | `latest` | `latest` 跟上游 / `pinned` 只用快照 |
+| `SUSFS_USE_DEV` | `0` | 1 = 改用 `-dev` 分支 |
+| `SUSFS_COMMIT` | 空 | 填 40 位哈希就锁死，不再跟最新 |
+| `SUSFS_MAX_ROLLBACK` | `3` | 最多往回退几版 |
+| `SUSFS_CLONE_DEPTH` | `0` | 0 = 自动（回退次数 + 6） |
+
+想复现某一次编译，把 commit 钉死：
+
+```bash
+SUSFS_COMMIT="27dd26e169d1ccec7b4d48bb2d157aaa90bb18a5"   # v2.4.0
+```
+
+当前快照是 **v2.4.0**（`27dd26e1`，2026-11-28），补丁 3422 行。
+相比 v2.3.0 的主要变化：
+
+- 新增 `sus_path` 的 UID 过滤（`CMD_SUSFS_SET_SUS_PATH_UID_FILTER`）
+- 新增 `SUSFS_LOGI_RL` / `SUSFS_LOGE_RL` 限流日志宏
+- 移除了 `getname_safe` / `putname_safe` 宏
+- `susfs_switch_to_ksu_domain()` 不再需要 `__maybe_unused`（上游自己处理了）
 
 ### 4.2 风驰 / HMBIRD 调度
 
@@ -386,10 +462,26 @@ BBG 不在 patch 里，要 clone 源码：
 
 ```bash
 git clone --depth=1 https://github.com/vc-teahouse/Baseband-guard.git Baseband-guard
-mkdir -p security/baseband-guard
-ln -sfn ../../Baseband-guard/Makefile security/baseband-guard/Makefile
-ln -sfn ../../Baseband-guard/Kconfig  security/baseband-guard/Kconfig
+
+# 整个目录做软链，不要只链 Makefile/Kconfig
+rm -rf security/baseband-guard
+ln -s ../Baseband-guard security/baseband-guard
+
 echo 'obj-$(CONFIG_BBG) += baseband-guard/' >> security/Makefile
+```
+
+**必须是整个目录的软链。** 只链 `Makefile` 和 `Kconfig` 的话，kbuild 进到
+`security/baseband-guard/` 找不到 `baseband_guard.c`，会报：
+
+```
+No rule to make target 'security/baseband-guard/baseband_guard.o'
+```
+
+验证：
+
+```bash
+ls -l security/baseband-guard          # 应该是 -> ../Baseband-guard
+ls security/baseband-guard/*.c         # 应该能看到 baseband_guard.c
 ```
 
 `security/Kconfig` 的 `endmenu` 之前加：
@@ -452,6 +544,27 @@ int same_magic(const char *amagic, const char *bmagic, bool has_crcs)
 3. OPLUS 自己的驱动里有字符串比较（`oplus_bsp_*` 系列）
 4. 出问题时你没法一眼确认"跑的是不是我自己编的那个"
 
+### 5.1b banner 里的构建者名字
+
+`Linux version 6.6.118-android15-8-o-4k (root@你的电脑名) ...`
+括号里那一段默认是"用户名@主机名"。如果你会把内核发出去，它会暴露电脑名。
+
+编译前设两个环境变量就能换掉（脚本里对应 `config.sh` 的 `BUILD_USER_NAME`）：
+
+```bash
+export KBUILD_BUILD_USER=builder
+export KBUILD_BUILD_HOST=builder
+```
+
+实测效果：
+
+```text
+改之前：Linux version 6.6.118-android15-8-o-4k (root@DESKTOP-XXXXX) ...
+改之后：Linux version 6.6.118-android15-8-o-4k (builder@builder) ...
+```
+
+只影响 banner 字符串，不影响 ABI、不影响版本串、不影响模块加载。
+
 **真正的开机判据是 `module_layout` 的 CRC**，不是 vermagic。
 见第 8 节的 ABI 门禁。
 
@@ -500,7 +613,17 @@ int same_magic(const char *amagic, const char *bmagic, bool has_crcs)
 
 ### 5.3 SUSFS 的两个 `-Werror` 修复
 
-打开 `fs/susfs.c`，给这两个函数加 `__maybe_unused`：
+**只对 v2.3.x 及更早版本需要这一步。v2.4.0 起上游已经自己处理了，跳过。**
+
+先确认版本：
+
+```bash
+grep '^#define SUSFS_VERSION' include/linux/susfs.h
+```
+
+如果是 `v2.4.0` 或更新，**不要改**，直接跳到第 6 节。
+
+如果输出是 `v2.3.0` 或更早，打开 `fs/susfs.c`，给这两个函数加 `__maybe_unused`：
 
 ```c
 static __maybe_unused struct cred *susfs_switch_to_ksu_domain(void) { ... }
@@ -512,6 +635,8 @@ static __maybe_unused void susfs_restore_creds(struct cred *orig_cred) { ... }
 ```
 error: unused function 'susfs_switch_to_ksu_domain' [-Werror,-Wunused-function]
 ```
+
+> `build/fixups.sh` 会自动判断版本：v2.4.x 以上跳过，v2.3.x 才加。
 
 ---
 

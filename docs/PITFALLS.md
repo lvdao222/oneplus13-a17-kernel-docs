@@ -731,7 +731,7 @@ git ls-remote --heads https://github.com/owner/repo
 -- BakaSU version code: 30700
 ```
 
-而不是预期的 `35257`。管理器装好后提示内核版本不匹配。
+而不是预期的 `35292`。管理器装好后提示内核版本不匹配。
 
 #### 原因
 
@@ -754,6 +754,222 @@ rm -rf "$KSU/.git"
 ```
 
 然后把 `Kbuild` 里的版本号写死（见 BUILD.md 3.5）。
+
+---
+
+### 3.7 管理器 APK 和内核驱动不是同一次 CI（版本号对不上）
+
+#### 现象
+
+管理器首页能显示「内核版本」和「管理器版本」，但两者数字不一样，例如：
+
+```
+内核版本    v4.2.0-rc3-6a9851e0
+管理器版本  v4.2.0-rc3 (35257/13)
+```
+
+或者首页弹出黄色警告卡：
+
+```
+require_manager_version   /   require_kernel_version
+```
+
+#### 原因
+
+两边的版本号是**各算各的**，公式完全相同：
+
+```kotlin
+// BakaSU/manager/build.gradle.kts 第 46 行
+extra["managerVersionCode"] = 30000 + getGitCommitCount() + 700
+```
+
+```make
+# BakaSU/kernel/Kbuild
+KSU_LOCAL_VERSION := $(shell cd $(KSU_SRC); git rev-list --count HEAD)
+KSU_VERSION := $(shell expr 30000 + $(KSU_LOCAL_VERSION) + 700)
+```
+
+**都是 `30700 + 提交数`。** 但如果你：
+
+- 内核用 `main` 的最新 commit（4592 → 35292）
+- APK 用三个月前下载的 `BakaSU_v4.2.0-rc3_35257`（对应 4557）
+
+两边就差 35 个版本号。
+
+#### 注意：判定"能不能用"的不是这个数字
+
+`HomePage.kt` 里的判定用的是 **`UAPIVersion`**，不是 `KSU_VERSION`：
+
+```kotlin
+if ((systemStatus.kernelUAPIVersion ?: 1) > systemStatus.managerUAPIVersion) {
+    WarningCard(message = "require_manager_version")   // 管理器太旧
+} else {
+    WarningCard(message = "require_kernel_version")    // 内核太旧
+}
+```
+
+`KSU_VERSION` 只影响显示。所以"数字不一样"本身不会让你丢 root，
+但会让功能开关（新 UAPI 才有的能力）被判定为不可用。
+
+#### 解法：两边都跟"最近成功的 CI"走
+
+不要分别取「分支 HEAD」和「Releases 里的 APK」。正确做法：
+
+```bash
+# 1. 找 main 上最近一次成功的 build-manager CI
+gh api "repos/Baka-SU/BakaSU/actions/workflows/build-manager.yml/runs?branch=main&status=success&event=push&per_page=5" \
+  --jq '.workflow_runs[] | [.id, .head_sha] | @tsv'
+
+# 2. 用这次 run 的 head_sha 作为内核驱动 commit
+# 3. 下载这次 run 的 Manager-release 产物作为 APK
+```
+
+同一次 run 的 `head_sha` 既决定驱动源码，也决定 APK 的 `versionCode`，
+所以两边天然一致。
+
+`build/build.sh` 已经内置这个逻辑，并且**编译失败会自动回退到上一个成功的 CI**。
+
+#### 还有个更隐蔽的坑：签名哈希
+
+内核里写死了一组管理器签名（`kernel/manager/manager_sign.h`）：
+
+```c
+#define EXPECTED_SIZE_BAKASU 0x377
+#define EXPECTED_HASH_BAKASU "d3469712b6214462764a1d8d3e5cbe1d6819a0b629791b9f4101867821f1df64"
+```
+
+APK 的签名对不上，内核根本不认它是管理器 —— 表现是管理器能装、能开，
+但一直显示"未安装"或拿不到 root。所以 **APK 必须来自官方 CI，不能自己重签**，
+除非你同时把新签名编译进内核（`KSU_EXPECTED_SIZE` / `KSU_EXPECTED_HASH`）。
+
+验证方法：
+
+```bash
+python3 build/manager-apk.py inspect --apk BakaSU_xxx.apk
+# SIZE=0x0377
+# SHA256=d3469712b6214462764a1d8d3e5cbe1d6819a0b629791b9f4101867821f1df64
+```
+
+两个值都要和 `manager_sign.h` 里的一致。
+
+#### 重签名时还必须关掉 v1 签名
+
+内核会主动拒绝带 v1 签名的 APK：
+
+```c
+if (has_v1_signing) {
+    pr_err("Unexpected v1 signature scheme found!\n");
+    goto invalid;
+}
+```
+
+`apksigner` 默认会同时生成 v1+v2+v3。必须显式关掉：
+
+```bash
+apksigner sign --v1-signing-enabled false \
+               --v2-signing-enabled true \
+               --v3-signing-enabled true ...
+```
+
+否则管理器装了也识别不了，而且日志里只有一行 `Unexpected v1 signature scheme found`，
+很容易被忽略。
+
+---
+
+### 3.8 `security/baseband-guard` 只软链了两个文件
+
+#### 现象
+
+编译到 `security/` 阶段直接停下：
+
+```
+make[5]: *** No rule to make target 'security/baseband-guard/baseband_guard.o',
+          needed by 'security/baseband-guard/built-in.a'.  Stop.
+```
+
+但前面明明打印了 `-- BBG was enabled!`，看起来配置是对的。
+
+#### 原因
+
+BBG 的挂载方式是"把整个目录链进 `security/`"：
+
+```bash
+ln -s ../Baseband-guard security/baseband-guard
+```
+
+如果只链了两个文件（`Makefile`、`Kconfig`），kbuild 进到
+`security/baseband-guard/` 目录后找不到 `baseband_guard.c`，
+自然就没有 `baseband_guard.o` 这个目标。
+
+```text
+# 错的（只有两个软链，没有 .c）
+security/baseband-guard/
+├── Makefile -> ../../Baseband-guard/Makefile
+└── Kconfig  -> ../../Baseband-guard/Kconfig
+
+# 对的（整个目录是软链）
+security/baseband-guard -> ../Baseband-guard
+```
+
+#### 解法
+
+```bash
+cd kernel_platform/common
+rm -rf security/baseband-guard
+ln -s ../Baseband-guard security/baseband-guard
+ls security/baseband-guard/        # 应该能看到 baseband_guard.c
+```
+
+`build/fixups.sh` 已经改成整目录软链，并且会识别旧脚本留下的"半吊子"目录并修正。
+
+> 这个坑的迷惑之处在于：BBG 自己的 Makefile 打印了一堆"检查通过"的日志，
+> 真正报错的是上一层 kbuild，看起来像是内核配置问题。
+
+---
+
+### 3.9 `--depth=1` 克隆 BakaSU，版本号算成 30701
+
+#### 现象
+
+编译日志：
+
+```
+-- BakaSU version code: 30701
+```
+
+而不是 35292。管理器装上一看版本差了三万多。
+
+#### 原因
+
+```make
+KSU_LOCAL_VERSION := $(shell cd $(KSU_SRC); git rev-list --count HEAD)
+KSU_VERSION := $(shell expr 30000 + $(KSU_LOCAL_VERSION) + 700)
+```
+
+`--depth=1` 是浅克隆，历史只有 1 个提交，`rev-list --count HEAD` 返回 1，
+于是 `KSU_VERSION = 30000 + 1 + 700 = 30701`。
+
+#### 解法
+
+用 **blobless** 克隆，而不是 shallow：
+
+```bash
+# 对：完整历史，但不下载文件内容，约 30 秒 / 几十 MB
+git clone --filter=blob:none https://github.com/Baka-SU/BakaSU.git bakasu
+
+# 错：只有 1 个提交
+git clone --depth=1 https://github.com/Baka-SU/BakaSU.git bakasu
+```
+
+验证：
+
+```bash
+cd bakasu && git rev-list --count HEAD    # 应该 > 4000
+```
+
+> 判断依据不是"克隆快不快"，而是 `rev-list --count` 能不能数到全部历史。
+> 顺便说：管理器 APK 的 `versionCode` 也是同一个公式算的，
+> 所以浅克隆不仅让数字错，还必然和 APK 对不上。
 
 ---
 
@@ -1354,3 +1570,65 @@ adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic|
 | 30 | 进 fastboot 后才备份 boot | 环境 | 备份必然失败 | 重启前先在 adb 里备份 |
 | 31 | 进度条分母用源码文件数 | 环境 | 进度显示 8% 卡住 | 用实测编译单元数 |
 | 32 | 以为 vermagic 决定模块能否加载 | 判断 | 归因错误 | `MODVERSIONS=y` 时只比后半段 |
+| 33 | SUSFS 补丁打一半失败没还原 | 致命 | 回退时在脏树上重试，必然全失败 | 失败后 `git checkout` + 删新建文件 |
+| 34 | 用 `--depth=1` clone SUSFS 却想回退 | 环境 | `HEAD~1` 不存在，退不动 | `SUSFS_CLONE_DEPTH=0`（自动加余量） |
+| 35 | `--skip-sync` 重跑时重复打 SUSFS | 环境 | 第二个 hunk 全部 reject | 先反向 dry-run，已打上就跳过 |
+
+---
+
+## 第七部分：SUSFS 自动回退的实现细节
+
+这一节写给"想知道脚本到底怎么退"的人。云端 `A_lvdao_gki` 的 `SUSFS_META`
+就是这个语义：**默认跟上游最新，出问题才往回退**。
+
+### 7.1 三个阶段的回退
+
+```
+阶段 1（打补丁）   dry-run 不通过 → HEAD~1，最多 SUSFS_MAX_ROLLBACK 次
+阶段 2（编译）     能打上但编不过 → 继续 HEAD~1（这时才会发现上游改了内核内部接口）
+阶段 3（兜底）     上游全退完还不行 → patches/ 里的快照
+```
+
+阶段 2 很关键：补丁"能打上"只代表文本能对齐，不代表能编译。
+上游 SUSFS 经常跟着 KernelSU 的接口一起改，`ksu_handle_*` 少一个就会报未定义。
+
+### 7.2 为什么必须还原源码树
+
+`patch` 不是原子的。一个补丁里有 27 个文件，打到第 20 个失败时，
+前 19 个已经改完了。如果不还原：
+
+- 回退到 `HEAD~1` 再打，前 19 个文件会变成"重复应用" → 全部 reject
+- 你会看到"明明退了一版还是打不上"，其实是自己把自己弄脏了
+
+脚本的做法：
+
+```bash
+# 1. 补丁里 +++ b/ 列出的文件 → git checkout 还原
+# 2. 补丁里 --- /dev/null 新建的文件 → 删掉
+# 3. .rej / .orig → 删掉
+```
+
+只碰这个补丁涉及的文件，不动源码树里其他改动。
+
+### 7.3 验证回退真的生效
+
+```bash
+# 打完补丁后，反向 dry-run 应该"全部通过"
+cd /work/oneplus13/kernel_platform/common
+patch -p1 -F 3 --forward --dry-run --reverse < \
+  /work/oneplus13/.susfs-src/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch
+# 期望：checking file ... （没有任何 "hunk ignored"）
+```
+
+反向 dry-run 能过 = 补丁确实完整应用了，没漏 hunk、没被 fuzz 弄丢上下文。
+
+### 7.4 实测记录（2026-12-01）
+
+```text
+上游 HEAD            27dd26e1  (v2.4.0, 2026-11-28)
+补丁行数             3422
+正向 dry-run          通过
+真打                  通过（27 个文件）
+反向 dry-run          通过
+产物                  CONFIG_KSU_SUSFS=y，11 个 SUSFS 子项全 =y
+```
