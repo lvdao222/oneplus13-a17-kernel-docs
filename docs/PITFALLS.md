@@ -1573,6 +1573,11 @@ adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic|
 | 33 | SUSFS 补丁打一半失败没还原 | 致命 | 回退时在脏树上重试，必然全失败 | 失败后 `git checkout` + 删新建文件 |
 | 34 | 用 `--depth=1` clone SUSFS 却想回退 | 环境 | `HEAD~1` 不存在，退不动 | `SUSFS_CLONE_DEPTH=0`（自动加余量） |
 | 35 | `--skip-sync` 重跑时重复打 SUSFS | 环境 | 第二个 hunk 全部 reject | 先反向 dry-run，已打上就跳过 |
+| 36 | 诊断脚本自己吃掉 30% CPU | 诊断 | 把"幽灵进程"当成发热元凶 | 测之前先 `pkill -9 -f dev_`；改用 `top -H` |
+| 37 | 用贪婪正则解析 `/proc/<pid>/stat` | 诊断 | comm 含空格/括号时字段错位，统计全 0 | 用 `${line##*) }` 按最后一个 `)` 切 |
+| 38 | 跑着 `dumpsys meminfo` 看换页 | 诊断 | 900–1800 页/秒，误判内存不足 | 只读 `/proc`；判断内存看 PSI，不看换页数 |
+| 39 | 用 `uname -r` 判断跑的是哪个内核 | 诊断 | SUSFS 伪装后认错内核 | 看 `/proc/version` 编译时间 + `zram0/comp_algorithm` |
+| 40 | 以为 ZRAM 是自编内核加的 | 诊断 | 归因错误 | `config` 与原厂 diff，ZRAM 段零差异 |
 
 ---
 
@@ -1632,3 +1637,149 @@ patch -p1 -F 3 --forward --dry-run --reverse < \
 反向 dry-run          通过
 产物                  CONFIG_KSU_SUSFS=y，11 个 SUSFS 子项全 =y
 ```
+
+---
+
+## 第八部分：发热诊断 —— 三个把自己骗了的测量坑
+
+这一部分不是编译坑，是**诊断坑**。如果你按常规方法测「谁在吃 CPU」，
+大概率会得出完全错误的结论，因为测量工具本身就在制造假象。
+
+### 8.1 坑一：采样脚本自己吃掉 30% CPU
+
+**现象**：设备空闲时 `top` 显示有个 `sh` 进程占 29.9%，而且它没有 cmdline，
+看起来像"幽灵进程"。
+
+**真相**：那是诊断脚本自己。
+
+```bash
+# 典型的有毒写法
+snap() {
+	for p in /proc/[0-9]*; do
+		line=$(cat "$p/stat")
+		comm=$(printf '%s' "$line" | sed 's/^[0-9]* (\(.*\)) .*/\1/')
+		rest=$(printf '%s' "$line" | sed 's/^[0-9]* (.*) //')
+		...
+	done
+}
+while true; do snap; sleep 3; done
+```
+
+Android 上通常有 700–1200 个进程。每轮要 fork 出 2 个 `sed`，
+再加 `cat`，就是 2000+ 次进程创建。每 3 秒一轮，CPU 直接被吃掉三成。
+
+**教训**：诊断「谁在烧 CPU」之前，先确认自己的脚本不在烧 CPU。
+
+```bash
+# 停掉所有自己放的采样器
+su -c 'pkill -9 -f bootwatch; pkill -9 -f dev_'
+```
+
+替代方案：直接用 toybox 的 `top`，它读 `/proc` 是 C 实现，没有 fork 开销。
+
+```bash
+top -H -b -n 1 -m 20 -o PID,TID,USER,RES,S,%CPU,CMDLINE
+```
+
+### 8.2 坑二：`/proc/<pid>/stat` 的 comm 字段会骗你
+
+`/proc/<pid>/stat` 的格式是：
+
+```
+pid (comm) state ppid ... utime stime ...
+```
+
+`comm` 最长 15 字节，**可以包含空格和括号**。真实例子：
+
+```
+32397 (kworker/4:0-events) S 2 ...
+1439 (crtc_commit:210) S 2 ...
+```
+
+如果你用贪婪正则：
+
+```bash
+rest=$(sed 's/^[0-9]* (.*) //' <<< "$line")
+```
+
+`.*` 会一路吃到**最后一个** `) `。大多数时候没问题，但只要 comm 里带括号
+（比如 `(sd-pam)`、`(cpudmof/0-7)`），字段就会错位，
+算出来的 utime/stime 完全是垃圾。
+
+**正确写法**：按**最后一个** `)` 切。
+
+```bash
+line=$(cat "$t/stat")
+rest=${line##*) }        # 删掉最后一个 ") " 及之前的所有内容
+set -- $rest
+# $1=state  $2=ppid  ...  $12=utime  $13=stime
+```
+
+或者干脆用 awk 的 `substr` 配合 `match`：
+
+```bash
+awk '{ i=match($0, /\) [A-Z] /); rest=substr($0, i+2); split(rest, a, " ");
+       print $1, a[1], a[12], a[13] }' /proc/$pid/stat
+```
+
+**验证方法**：拿一个你知道在忙的进程，用 `top -H` 和你的脚本对比，
+数字应该接近。差一个数量级就是解析错了。
+
+### 8.3 坑三：`dumpsys meminfo` 会自己制造换页
+
+**现象**：`pswpout` 每秒 900–1800 页，看起来"内存严重不足"。
+
+**真相**：`dumpsys meminfo` 要遍历所有进程的页表来算 PSS，
+这个动作本身就会把大量页换进来再换出去。
+
+实测对比（同一台机器、同一时刻）：
+
+| 测量方式 | pswpout/s | MemAvailable |
+| --- | --- | --- |
+| 跑着 `dumpsys meminfo` | 900–1810 | 10.4 GB |
+| 只读 `/proc` | 600–630 | 10.4 GB |
+
+注意 `MemAvailable` 两种情况下都稳定在 10 GB —— 说明**根本没有内存压力**，
+那 600 页/秒是 ColorOS 自己的后台回收（`oplus_bsp_zram_opt` 的动态阈值在起作用）。
+
+**判断内存是否真的紧张，看 PSI，不要看换页数**：
+
+```bash
+cat /proc/pressure/memory
+# some avg10=0.00 avg60=0.00 avg300=0.00   <- 0 就是没压力
+```
+
+`some` 表示"至少有一个任务因为内存而停顿的时间占比"。
+长期 0.00 就说明内核没有因为缺内存让任何人等过。
+
+### 8.4 坑四：`uname -r` 不能用来判断跑的是哪个内核
+
+开了 SUSFS 的 `CONFIG_KSU_SUSFS_SPOOF_UNAME` 之后：
+
+```bash
+$ uname -r
+6.6.118-android15-8-gc4127a25dcf3-ab15863337-4k      # 假的
+
+$ cat /proc/version
+Linux version 6.6.118-android15-8-o-4k (builder@builder) ... #1 SMP PREEMPT Tue Dec 1 09:49:59 HKT 2026
+```
+
+`uname` 被伪装成上游的随机串，`/proc/version` 才是真的。
+
+**可靠的身份判断**：
+
+1. `/proc/version` 里的编译时间戳 + `(builder@builder)`（脱敏后的 builder 名）
+2. `/sys/block/zram0/comp_algorithm` 里有没有 `lz4k`（有 = 打过 SukiSU zram 补丁）
+3. `zcat /proc/config.gz | grep <某个你改过的 CONFIG_>`
+
+### 8.5 一张表：这次排除掉的怀疑
+
+| 怀疑 | 怎么排除的 | 结论 |
+| --- | --- | --- |
+| ZRAM 是自编内核加的 | `config` 与原厂逐行 diff，ZRAM 段零差异 | 否 |
+| 内存不足 | `MemAvailable` 10.4 GB，PSI 0.00 | 否 |
+| `athena:pinner` 锁 2 GB | 原厂同样锁，且内存充裕 | 否 |
+| SUSFS uid filter 开销 | 内核里是 RCU bitmap，O(1)，只在 `ioprio`/`setpriority` 调用 | 否 |
+| HMBIRD 调度器 | `/sys/kernel/sched_ext/` 不存在，只有 `scx_debug=8` | 未启用 |
+| moka 拆温控 | 用户此前长期使用无异常 | 不是本轮原因 |
+| 采样脚本 | 停掉后 CPU 立刻从 40% 降到 8% | **是它** |
