@@ -300,10 +300,10 @@ KSU_COMMIT_SHA := $(shell cd $(KSU_SRC); $(GIT_BIN) rev-parse --short=8 HEAD ...
 KSU_SRC := $(srctree)/$(src)
 
 LOCAL_GIT_EXISTS := 1
-KSU_LOCAL_VERSION := 4592
-KSU_VERSION := 35292
+KSU_LOCAL_VERSION := 4594          # 随 CI 变，这里只是举例
+KSU_VERSION := 35294
 KSU_TAG_NAME := v4.2.0-rc3
-KSU_COMMIT_SHA := 6a9851e0
+KSU_COMMIT_SHA := 8f80c067
 KSU_BRANCH_NAME := main
 ```
 
@@ -323,7 +323,10 @@ endif
 ```
 
 **`KSU_VERSION` 的算法是 `30700 + 提交数`，不是随便填的常数。**
-`35292` = `30700 + 4592`，对应 `v4.2.0-rc3` 的 `6a9851e0`。
+`35294` = `30700 + 4594`，对应 `v4.2.0-rc3` 的 `8f80c067`（设备现跑的这版）。
+
+> 历史值：`35292` = `30700 + 4592`，对应 `6a9851e0`。这个数每天都在变，
+> **不要抄本文档里的数字**，用 `git rev-list --count HEAD` 自己算。
 
 这个数字**必须**和你要装的管理器 APK 的 `versionCode` 完全一致，否则管理器首页会提示
 `require_kernel_version` / `require_manager_version`。
@@ -406,7 +409,8 @@ cp -a $S/include/linux/. include/linux/
 
 上游：`simonpunk/susfs4ksu`，分支 `gki-android15-6.6`。
 
-**默认拉最新，打不上才回退。** 这是云端编译的行为，也是脚本的行为：
+**默认拉最新，打不上才回退。** 上游 `lvdao222/A_lvdao_gki` 的云编译工作流就是这个
+语义（`SUSFS_META`），本地脚本照搬了同一套逻辑：
 
 1. clone 上游最新，先 `patch --dry-run`（一个字节都不写）
 2. dry-run 过了才真打；真打中途失败会**把这次改过的文件还原**，不留半成品
@@ -1094,7 +1098,7 @@ adb shell su -c id        # 应为 uid=0(root)
 | `repo: command not found` | `~/bin` 没进 PATH | `source ~/.bashrc` |
 | `repo sync` 一直卡 0% | 网络 / 代理 | 换网络；`-j4` |
 | `Permission denied (publickey)` | 用了 SSH 地址 | 全部换 HTTPS 地址 |
-| `KernelSU: version mismatch` | `KSU_VERSION` 不对 | 见 3.5，应为 35257 |
+| `KernelSU: version mismatch` | `KSU_VERSION` 不对 | 见 3.5；应为 `30700 + 提交数`（当前 35294） |
 
 ---
 

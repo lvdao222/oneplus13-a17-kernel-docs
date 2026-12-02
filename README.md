@@ -11,8 +11,20 @@
 | 内核版本串 | `6.6.118-android15-8-o-4k` |
 | KMI 代次 | generation 8（`android15-8`） |
 | 源码基线 | `OnePlusOSS/kernel_manifest`，分支 `oneplus/sm8750`，清单 `oneplus_13_b.xml` |
-| Root 方案 | BakaSU built-in（`KSU_VERSION = 30700 + 提交数`，当前 CI 为 35292） |
+| Root 方案 | BakaSU built-in（`KSU_VERSION = 30700 + 提交数`，当前设备为 35294） |
 | 验证状态 | **已刷入真机，正常开机，六个功能逐项触发验证通过** |
+
+> **设备上跑的是本地编译产物**，不是上游 `lvdao222/A_lvdao_gki` 的云编译产物。
+> 两者的差别：本内核多了 lz4kd、Re-Kernel，并且 SUSFS 是 v2.4.0。
+> **KPN / KPM 没有打进去**（`KPM_MODE=N/A`），工具在 `patches/kpn/` 里但未在真机验证。
+> 判定依据（三条一起看，别只看 `uname -r`）：
+>
+> ```bash
+> adb shell "su -c 'cat /proc/version'"
+> # → Linux version 6.6.118-android15-8-o-4k (builder@builder) ... #1 SMP PREEMPT Thu Dec 3 01:43:55 HKT 2026
+> adb shell "su -c 'grep -c rekernel /proc/kallsyms'"      # → 18
+> adb shell "su -c 'cat /sys/block/zram0/comp_algorithm'"  # → ... [lz4kd]
+> ```
 
 ---
 
@@ -148,8 +160,13 @@ CONFIG_TCP_CONG_BBR3=y      CONFIG_SYSVIPC=y
 CONFIG_TCP_CONG_ADVANCED=y  CONFIG_KSU=y  CONFIG_KSU_SUSFS=y
 ```
 
-> **不含 Re:Kernel**。上游那套内置了，这里刻意去掉——它和 BakaSU 的
-> hook 有重叠，去掉之后更干净。
+> **含 Re:Kernel**（`CONFIG_REKERNEL=y`）。上游面板默认不带，本内核编进去了。
+> 判据：`grep -c rekernel /proc/kallsyms` 返回 **18**，符号是 netlink 系的
+> （`rekernel_netlink_start` / `_stop` / `_ready`），**没有 `/proc` 节点**——
+> 这是正常的，它走 generic netlink，不要拿"找不到 `/proc/rekernel`"当没编进去。
+>
+> 注意：`Re:Kernel` 只管墓碑冻结的进程，**不碰网络栈**。FCM 偶尔收不到不是它导致的，
+> 而是被冻结的 App 收不到推送——把微信/QQ 加进墓碑白名单即可。
 
 ### 关于 HMBIRD 的 `scx_enable=0`
 
@@ -185,6 +202,10 @@ adb shell su -c 'echo 0 > /proc/hmbird_sched/scx_enable'   # 恢复默认
 | 二进制差异 | — | **1127 字节 / 33 处连续差异，聚成 5 个区域** |
 | `vmlinux.symvers` | 16,447 个符号 | **逐字节相同，CRC 零差异** |
 
+> 上表是 `20261201-1400` 那一版两次独立编译的对比（同源码、同配置、同工具链）。
+> 设备上现在跑的是 `20261203-0138`，多了 lz4kd / Re-Kernel，符号数 16,458，
+> config 7,860 行——与设备 `/proc/config.gz` 拉下来 **逐行零差异**。
+
 那 1127 字节的差异，全部是构建期的随机/时间信息，逐条确认过：
 
 1. 版本 banner 里的编译序号 `#7` → `#1`
@@ -200,10 +221,11 @@ adb shell su -c 'echo 0 > /proc/hmbird_sched/scx_enable'   # 恢复默认
 
 | 检查 | 结果 |
 | --- | --- |
-| `vmlinux.symvers` 对比 | **逐字节相同**，16447 个符号，CRC 零差异 |
-| `config` 对比 | **7848 行完全相同**，与设备 `/proc/config.gz` 也一致 |
+| `vmlinux.symvers` 对比 | **逐字节相同**，16447 个符号，CRC 零差异（1400 版） |
+| `config` 对比 | 1400 版 7848 行；设备现跑 0138 版 **7860 行，与 `/proc/config.gz` 零差异** |
 | `Image` 大小 | 37,288,448 B，**完全相同** |
 | `Image` 二进制 | 差 1127 字节，仅 build-id / 时间戳 / 签名密钥序列号 |
+| `boot_a` 回读 | `85d8d15a…eb21`，与 `boot-20261203-0138.img` **逐字节一致** |
 
 符号表相同 → ABI 相同；配置相同 → 功能相同。
 这两条已经足以证明"编出来的东西就是设备上跑的东西"。
@@ -211,7 +233,7 @@ adb shell su -c 'echo 0 > /proc/hmbird_sched/scx_enable'   # 恢复默认
 ### ABI 门禁输出
 
 ```text
-内核导出符号   : 16447
+内核导出符号   : 16458          # 0138 版；1400 版是 16447
 模块导出符号   : 46501
 待检模块总数   : 1080
 vendor_boot_ramdisk : 520/520 clean
@@ -234,7 +256,7 @@ module_layout 分布  : {'0x4e276f37': 1080}
 | `common` | `oneplus/sm8750_b_16.0.0_oneplus_13` | `e1b346b6b4f4096eb342ae3684838a942fd6f6c4` |
 | `msm-kernel` | 同上 | `6028f47faddaa27700f8dd3a1d83906ea8f27170` |
 | `modules` / `devicetree` | 同上 | `d50b305f7da9e14715a25120a4ac7b1a4b8b97c3` |
-| `BakaSU` | `Baka-SU/BakaSU` `main` | `516d3e87fbc986ccefdde2c2765f1700612441a9` |
+| `BakaSU` | `Baka-SU/BakaSU` `main` | `8f80c067`（35294，设备现跑） |
 | clang | `prebuilts/clang/host/linux-x86/clang-r510928` | — |
 
 > BakaSU 的仓库地址是 `Baka-SU/BakaSU`，分支 `main`。
@@ -256,7 +278,8 @@ module_layout 分布  : {'0x4e276f37': 1080}
 | `50-hmbird.cfg` | HMBIRD，且关掉互斥的 `SCHED_CLASS_EXT` / `SLIM_SCHED` |
 | `60-droidspaces.cfg` | ntsync、SysV IPC、命名空间、tmpfs xattr |
 
-合并结果已验证：**7848 行，与设备实际生效的 `/proc/config.gz` 零差异。**
+合并结果已验证：**7860 行，与设备实际生效的 `/proc/config.gz` 逐行零差异。**
+（`20261201-1400` 那版是 7848 行，0138 加了 lz4kd / Re-Kernel 后变成 7860。）
 
 ---
 

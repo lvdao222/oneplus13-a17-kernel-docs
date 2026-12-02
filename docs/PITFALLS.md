@@ -731,7 +731,7 @@ git ls-remote --heads https://github.com/owner/repo
 -- BakaSU version code: 30700
 ```
 
-而不是预期的 `35292`。管理器装好后提示内核版本不匹配。
+而不是预期的 `35294`。管理器装好后提示内核版本不匹配。
 
 #### 原因
 
@@ -791,7 +791,7 @@ KSU_VERSION := $(shell expr 30000 + $(KSU_LOCAL_VERSION) + 700)
 
 **都是 `30700 + 提交数`。** 但如果你：
 
-- 内核用 `main` 的最新 commit（4592 → 35292）
+- 内核用 `main` 的最新 commit（4594 → 35294）
 - APK 用三个月前下载的 `BakaSU_v4.2.0-rc3_35257`（对应 4557）
 
 两边就差 35 个版本号。
@@ -937,7 +937,7 @@ ls security/baseband-guard/        # 应该能看到 baseband_guard.c
 -- BakaSU version code: 30701
 ```
 
-而不是 35292。管理器装上一看版本差了三万多。
+而不是 35294。管理器装上一看版本差了三万多。
 
 #### 原因
 
@@ -1969,14 +1969,27 @@ adb pull /data/local/tmp/b.img
 adb shell "su -c 'grep -c rekernel /proc/kallsyms'"
 ```
 
-### 9.7 坑：`/proc/config.gz` 不存在
+### 9.7 坑：`/proc/config.gz` 有时在、有时不在
 
-**现象**：`zcat /proc/config.gz` 报 `No such file or directory`，
+**现象**：`zcat /proc/config.gz` 有时报 `No such file or directory`，
 以为内核配置没编进去。
 
-**根因**：本机没开 `CONFIG_IKCONFIG_PROC`，所以运行时拿不到配置。
+**根因**：取决于 `CONFIG_IKCONFIG_PROC`。原厂 A17 的 config 里它是 `=y`
+（`stock17_config.txt:164`），所以**只要配置基线是从原厂 boot 提的，这个文件就一定在**。
+报"不存在"通常是下面两种：
 
-**替代方案**：
+1. 用了 Bazel 的纯 GKI 配置（`//common:kernel_aarch64`），那份没开
+2. 配置基线没抄全，`savedefconfig` 把它优化掉了
+
+**当前设备（`20261203-0138`）实测存在**，7860 行，和 `out/config-20261203-0138.txt`
+**逐行零差异**：
+
+```bash
+adb shell "su -c 'zcat /proc/config.gz'" > dev.config
+diff out/config-20261203-0138.txt dev.config && echo "配置一致"
+```
+
+**如果确实没有**，替代方案：
 
 | 想查什么 | 用什么 |
 | --- | --- |
