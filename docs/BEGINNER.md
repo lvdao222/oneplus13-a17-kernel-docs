@@ -105,6 +105,19 @@ userdata     ← 你的照片、聊天记录（绝对别碰！）
 
 解锁后，`adb shell getprop ro.boot.verifiedbootstate` 会返回 `orange`。
 
+> **⚠ 装了 SUSFS 之后这条会失灵。**
+> SUSFS 的 `SPOOF_CMDLINE_OR_BOOTCONFIG` 会把它改成 `green`，
+> 让你以为"怎么又上锁了"。别慌，也别跑去重新解锁（会清空数据）。
+>
+> 想确认真实状态，重启进 bootloader（电源+音量下），在电脑上跑：
+>
+> ```powershell
+> .\fastboot.exe getvar unlocked
+> # → unlocked: yes  就是解锁了
+> ```
+>
+> 更简单的判断：**能刷进去就是解锁了**。SUSFS 骗的是 App，骗不了 bootloader。
+
 ### 2.4 AK3（AnyKernel3）
 
 一个"自动换发动机的机器人"。

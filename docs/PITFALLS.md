@@ -1585,6 +1585,7 @@ adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic|
 | 45 | `strings Image \| grep -qx lz4kd` | 判断 | 永远匹配不到，误报"没编进去" | 用 `nm vmlinux` + `grep -a`（9.12） |
 | 46 | 把自编内核命名成 `boot_backup_stock` | **致命** | 救砖时刷的是自编内核，救不回来 | 按 banner 校验 `kleaf@build-host`（9.13） |
 | 47 | `zram.sh` 在第 7 步才 source，第 1 步就调用 | 静默 | 摘要少一行，看不出 ZRAM 开没开 | 三个 source 提到环境检查之前（9.14） |
+| 48 | 用 `getprop verifiedbootstate` 判断是否解锁 | 判断 | SUSFS 伪装成 green，误以为没解锁 | 看 `fastboot getvar unlocked`，或"能刷就是解锁了"（9.15） |
 
 ---
 
@@ -2321,3 +2322,40 @@ bash build/build.sh --dry-run 2>&1 | head -14
 #   · Re-Kernel: 编进 Image（CONFIG_REKERNEL=y）
 # 且没有任何 command not found
 ```
+
+### 9.15 坑：`getprop ro.boot.verifiedbootstate` 显示 `green`，以为没解锁
+
+**现象**：设备明明早就解锁了，刷内核也一直成功，但：
+
+```bash
+adb shell getprop ro.boot.verifiedbootstate   # → green
+adb shell getprop ro.boot.flash.locked        # → 1
+```
+
+看起来像"没解锁 + 已上锁"，按教程应该停下。
+
+**根因**：SUSFS 的 `SPOOF_CMDLINE_OR_BOOTCONFIG` 把 `/proc/cmdline` 里的
+`oplusboot.verifiedbootstate=orange` 改成了 `green`。`getprop` 读的就是
+cmdline 派生的属性，所以跟着一起变。
+
+证据在 dmesg：
+
+```
+susfs:[0][1910][susfs_set_cmdline_or_bootconfig] fake_cmdline_or_bootconfig is set
+susfs:[0][1910][susfs_set_cmdline_or_bootconfig] CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG -> ret: 0
+```
+
+**怎么确认真实状态**：
+
+| 判据 | 真解锁 | 未解锁 |
+| --- | --- | --- |
+| `fastboot flash boot` 是否 `OKAY` | OKAY | `FAILED (remote: 'Flashing is not allowed')` |
+| `fastboot getvar unlocked` | `unlocked: yes` | `unlocked: no` |
+| 开机第一屏是否有橙色警告 | 有（一加会显示） | 无 |
+
+最直接的一条：**能刷进去就是解锁了**。SUSFS 只是骗 App，骗不了 bootloader。
+
+**注意**：`fastboot getvar unlocked` 要在 bootloader 里跑，adb 模式下拿不到。
+
+**别做的事**：看到 `green` 就以为没解锁，然后跑去 `fastboot flashing unlock`
+——那会**清空全部数据**，而且本来就不需要。
