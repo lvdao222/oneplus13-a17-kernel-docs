@@ -1583,6 +1583,7 @@ adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic|
 | 43 | 开机一次性设 zram 算法 | 静默 | `mmd_setup` 随后覆盖，swap 掉了 | 用看门狗盯 3 分钟（9.3） |
 | 44 | 升级 SUSFS 时重打整份补丁 | 致命 | 代码被插两遍，`redefinition` | 只覆盖三个私有文件（9.10） |
 | 45 | `strings Image \| grep -qx lz4kd` | 判断 | 永远匹配不到，误报"没编进去" | 用 `nm vmlinux` + `grep -a`（9.12） |
+| 46 | 把自编内核命名成 `boot_backup_stock` | **致命** | 救砖时刷的是自编内核，救不回来 | 按 banner 校验 `kleaf@build-host`（9.13） |
 
 ---
 
@@ -2231,3 +2232,47 @@ grep -aq "Re:Kernel" out/arch/arm64/boot/Image
 **顺带一个知识点**：`Image` 是 `objcopy` 出来的裸二进制，
 `strings` 的默认最小长度是 4，而且会被压缩段干扰。
 对内核镜像做字符串检查，`grep -a` 比 `strings | grep` 稳。
+
+### 9.13 坑：把自编内核命名成 `boot_backup_stock`，救砖时刷了自己编的
+
+**现象**：目录里有一个 `boot_backup_stock_20261203.img`，名字写着"原厂备份"，
+大小也对（100,663,296 B）。真出事的时候刷它，结果**还是开不了机**——
+因为它根本不是原厂。
+
+**怎么发现的**：比对 SHA256。
+
+```text
+6A9FDB65...8ACC3A  boot_backup_stock_20261203.img
+6A9FDB65...8ACC3A  release/out/boot-20261201-1400.img   ← 一模一样
+B8360295...493BD4  D:\OOS\17.0.0.102\images\boot.img    ← 这才是原厂
+B8360295...493BD4  stock_boot.img
+```
+
+**根因**：备份脚本 `dd` 出来的是**当前正在跑的内核**，而当时设备上跑的
+就是自编的 `1400` 版。文件本身没错，错的是**名字**——`stock` 这个词
+让人以为可以拿来救砖。
+
+**判据：看内核 banner 里的主机名**（这段 ASCII 直接躺在 boot.img 里）。
+
+```text
+原厂 : Linux version 6.6.118-android15-8-gc4127a25dcf-ab15863337-4k (kleaf@build-host)
+自编 : Linux version 6.6.118-android15-8-o-4k                          (builder@builder)
+```
+
+两条差异都很硬：原厂串里有 git 描述 `gc4127a25dcf` 和 build id `ab15863337`，
+版本串结尾是 `-gc...-4k`；自编的是干净的 `-o-4k`。主机名一个 `kleaf@build-host`，
+一个 `builder@builder`。
+
+**解法**：
+
+1. 备份文件按内容命名，不按愿望命名：`boot_backup_<内核串>-<时间>.img`
+2. `flash.ps1 -Mode Rescue` 现在会先读 banner，看到 `builder@builder` 直接拒绝：
+
+   ```
+   [XX]   这个文件是自编内核，不是原厂 boot！
+   ```
+
+3. 原厂 boot 的**唯一可信来源**是固件包：`D:\OOS\17.0.0.102\images\boot.img`
+
+**教训**：`dd` 只能备份"现在是什么"，不能备份"原来是什么"。
+第一次刷机之前那一份才是原厂，之后所有"备份"都是自编的。

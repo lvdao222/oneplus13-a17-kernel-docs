@@ -452,6 +452,24 @@ cd C:\Users\<你>\platform-tools
 
 刷回原厂 boot，数据不会丢，手机会正常开机。
 
+> **⚠ 千万别刷错文件。**
+>
+> 你电脑上可能有好几个 `boot*.img`，名字都差不多。有个特别坑的情况：
+> 你之前备份的那个叫 `boot_backup_stock.img` 的文件，**其实不是原厂**——
+> 它是你当时手机上跑着的那个自编内核。拿它救砖，等于又刷了一遍坏内核。
+>
+> 怎么分辨？把文件拖进下面这条命令（PowerShell）：
+>
+> ```powershell
+> $t=[Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes('D:\你的文件.img'))
+> [regex]::Match($t,'Linux version 6\.6\.\d+\S*\s+\([^\)]{1,40}\)').Value
+> ```
+>
+> - 看到 `kleaf@build-host` → **真原厂**，可以救砖
+> - 看到 `builder@builder` → **自己编的**，刷了没用
+>
+> 最保险的原厂 boot 永远在固件包里：`D:\OOS\17.0.0.102\images\boot.img`。
+
 ### 6.3 进不了 fastboot
 
 **先试这两组按键**（各按住 15 秒）：

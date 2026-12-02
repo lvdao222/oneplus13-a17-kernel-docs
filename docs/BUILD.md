@@ -1062,9 +1062,13 @@ cd C:\Users\<你>\platform-tools
 验证：
 
 ```bash
-adb shell uname -r        # 应为 6.6.118-android15-8-o-4k
+adb shell su -c 'cat /proc/version'   # 应为 6.6.118-android15-8-o-4k (builder@builder)
 adb shell su -c id        # 应为 uid=0(root)
 ```
+
+> **别用 `uname -r`**。装了 `device_faker` 或开了 SUSFS 的 `SPOOF_UNAME` 之后，
+> 普通 shell 的 `uname -r` 会显示原厂串 `...-gc4127a25dcf-...-4k`，
+> 看起来像"刷回原厂了"。`/proc/version` 才是真的。
 
 回滚（数据不受影响）：
 
@@ -1072,6 +1076,27 @@ adb shell su -c id        # 应为 uid=0(root)
 .\fastboot.exe flash boot D:\OOS\17.0.0.102\images\boot.img
 .\fastboot.exe reboot
 ```
+
+### 10.1 怎么确认手里那个 `boot.img` 是真原厂
+
+不要看文件名。`dd` 出来的备份是**当前在跑的内核**，如果你当时跑的是自编内核，
+备份出来的就是自编内核——哪怕它叫 `boot_backup_stock.img`。
+
+看 banner 里的主机名，这段 ASCII 直接躺在 boot.img 里：
+
+```text
+原厂 : ...-gc4127a25dcf-ab15863337-4k (kleaf@build-host)
+自编 : ...-o-4k                      (builder@builder)
+```
+
+PowerShell 一行查：
+
+```powershell
+$t=[Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes('boot.img'))
+[regex]::Match($t,'Linux version 6\.6\.\d+\S*\s+\([^\)]{1,40}\)').Value
+```
+
+`flash/flash.ps1 -Mode Rescue` 已经内置这个检查，看到 `builder@builder` 会直接拒绝。
 
 ---
 
