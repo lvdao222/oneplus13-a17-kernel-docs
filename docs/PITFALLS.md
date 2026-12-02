@@ -1578,6 +1578,11 @@ adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic|
 | 38 | 跑着 `dumpsys meminfo` 看换页 | 诊断 | 900–1800 页/秒，误判内存不足 | 只读 `/proc`；判断内存看 PSI，不看换页数 |
 | 39 | 用 `uname -r` 判断跑的是哪个内核 | 诊断 | SUSFS 伪装后认错内核 | 看 `/proc/version` 编译时间 + `zram0/comp_algorithm` |
 | 40 | 以为 ZRAM 是自编内核加的 | 诊断 | 归因错误 | `config` 与原厂 diff，ZRAM 段零差异 |
+| 41 | 编 `zram.ko` 想换压缩算法 | 致命 | 不生效 / 和 OPLUS 模块抢 zram0 | 算法编进 Image，只改 sysfs（9.1） |
+| 42 | 模块脚本里 `swapon -p` | 静默 | BusyBox 不支持 `-p`，swap 永远挂不上 | 显式用 `/system/bin/swapon`（9.2） |
+| 43 | 开机一次性设 zram 算法 | 静默 | `mmd_setup` 随后覆盖，swap 掉了 | 用看门狗盯 3 分钟（9.3） |
+| 44 | 升级 SUSFS 时重打整份补丁 | 致命 | 代码被插两遍，`redefinition` | 只覆盖三个私有文件（9.10） |
+| 45 | `strings Image \| grep -qx lz4kd` | 判断 | 永远匹配不到，误报"没编进去" | 用 `nm vmlinux` + `grep -a`（9.12） |
 
 ---
 
@@ -1783,3 +1788,433 @@ Linux version 6.6.118-android15-8-o-4k (builder@builder) ... #1 SMP PREEMPT Tue 
 | HMBIRD 调度器 | `/sys/kernel/sched_ext/` 不存在，只有 `scx_debug=8` | 未启用 |
 | moka 拆温控 | 用户此前长期使用无异常 | 不是本轮原因 |
 | 采样脚本 | 停掉后 CPU 立刻从 40% 降到 8% | **是它** |
+
+---
+
+## 第九部分：ZRAM / Re-Kernel / 版本串（2026-12-03 新增）
+
+### 9.1 坑：以为要编 `zram.ko` 刷进去
+
+**现象**：想给一加 13 换 lz4kd 压缩算法，按别的机型教程编了个 `zram.ko`，
+刷进去要么不生效，要么和系统抢 zram0。
+
+**根因**：一加 13 的 `/dev/zram0` **不是**通用 `zram.ko` 创建的。
+`/vendor_dlkm/lib/modules/` 里只有：
+
+```
+oplus_bsp_hybridswap_zram.ko   ← 真正创建 /dev/zram0
+oplus_bsp_zram_opt.ko
+oplus_bsp_zsmalloc.ko
+```
+
+通用 `zram.ko` / `zsmalloc.ko` 在 `system_dlkm` 里，但 `modules.load` 根本没加载它们。
+
+**验证命令**：
+
+```bash
+adb shell "su -c 'ls /vendor_dlkm/lib/modules/ | grep -i zram'"
+adb shell "su -c 'grep -n \"^zram\" /vendor_dlkm/lib/modules/modules.load'"   # 无输出
+adb shell "su -c 'cat /proc/modules | grep -i zram'"                          # 只有 oplus_bsp_hybridswap_zram
+```
+
+**解法**：不要出 `.ko`。OPLUS 模块的 `zcomp_available_algorithm()` 只调用
+`crypto_has_comp()`，所以把 lz4kd 编进 Image（`CONFIG_CRYPTO_LZ4KD=y`）就够了，
+开机后 `echo lz4kd > /sys/block/zram0/comp_algorithm` 直接可用。
+
+### 9.2 坑：`swapon -p` 报 `invalid option -- p`
+
+**现象**：
+
+```
+swapon: invalid option -- p
+BusyBox v1.36.1.1 topjohnwu (2024-10-06 ...) multi-call binary.
+Usage: swapon [-a] [-e] [-d[POL]] [DEVICE]
+```
+
+算法切对了，但 `/proc/swaps` 永远是空的。
+
+**根因**：KernelSU 的 `service.sh` 里 `PATH` 最前面是 `/data/adb/ksu/bin`，
+`swapon` 解析到 BusyBox 的 applet，而 BusyBox 的 `swapon` **不支持 `-p`**。
+（toybox 的 `/system/bin/swapon` 支持。）
+
+这个坑特别阴，因为**同样的脚本换个环境可能就成功了** —— 早期一版碰巧
+用了 toybox，看起来「已经好了」，实际是运气。
+
+**解法**：显式指定 toybox，并做能力探测：
+
+```sh
+TOYBOX=/system/bin/toybox
+if "$TOYBOX" swapon --help 2>&1 | grep -q -- '-p'; then
+    "$TOYBOX" swapon -p "$PRIO" /dev/block/zram0
+else
+    swapon /dev/block/zram0        # 至少把 swap 挂上
+fi
+```
+
+**验证**：
+
+```bash
+adb shell "su -c '/system/bin/swapon --help | head -3'"
+# usage: swapon [-d] [-p priority] filename
+```
+
+### 9.3 坑：开机时系统自己会抢 zram
+
+**现象**：模块的 `service.sh` 里明明切好了，开机后 `cat comp_algorithm`
+算法是对的，但 `/proc/swaps` 空；或者过一会儿算法又被改回 `lzo-rle`。
+
+**根因**：系统自己的 `mmd_setup` 在开机过程中会执行
+`swapoff → reset → 设算法 → swapon`。如果模块动手太早，
+系统随后把设置覆盖掉，结果就是「算法对了但 swap 没挂」。
+
+**解法**：不要一次性设置，用**看门狗**：
+
+```sh
+# 等系统启动完成
+while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 1; done
+sleep 10
+
+# 盯 3 分钟，只要状态不对就补一次
+stable=0
+while [ $n -lt 36 ]; do
+    fix_state
+    [ $? -eq 0 ] && stable=$((stable+1)) || stable=0
+    [ $stable -ge 5 ] && exit 0     # 连续 5 次正确（约 25 秒）才收工
+    n=$((n+1)); sleep 5
+done
+```
+
+**日志一定要留**：`/data/local/tmp/zram-algo.log`。
+早期版本日志被 `2>/dev/null` 吞掉，排查时完全瞎。
+
+### 9.4 坑：`setlocalversion` 里有两个 `echo`，别用正则全文件替换
+
+**现象**：改内核版本串后缀，改完 `git diff` 发现
+`scripts/setlocalversion` 的函数体被改坏了，或者 `fi` 不见了。
+
+**根因**：这个文件里有两处 `echo`：
+
+1. 文件**最后一行**的 `echo "6.6.118-android15-8-o-4k-Lvdao"`（要改的）
+2. 函数体内部（约第 116 行）的 `echo "+"`（不能动的）
+
+用 `sed -i 's/echo ".*"/.../'` 这种全文件正则会同时命中两处。
+
+**解法**：只替换最后一行，并且做幂等判断：
+
+```sh
+SLV="$C/scripts/setlocalversion"
+WANT="6.6.118-android15-8-o-4k"
+if [ "$(tail -1 "$SLV")" = "echo \"$WANT\"" ]; then
+    :                                    # 已经是目标值
+else
+    printf '\necho "%s"\n' "$WANT" >> "$SLV"
+fi
+```
+
+**为什么这个坑致命**：版本串多一个 `-Lvdao`，1080 个厂商模块的 vermagic
+就对不上，**直接卡第一屏**。而 ABI 门禁只比 CRC，**查不出这个差异**。
+
+**验证**：
+
+```bash
+tail -3 kernel_platform/common/scripts/setlocalversion
+# 期望最后一行是 echo "6.6.118-android15-8-o-4k"
+
+strings out/arch/arm64/boot/Image | grep -m1 'Linux version'
+# 期望：Linux version 6.6.118-android15-8-o-4k
+```
+
+### 9.5 坑：`CONFIG_REKERNEL=m` 出不来 `rekernel.ko`
+
+**现象**：把 Re-Kernel 的 Kconfig 改成 `tristate`、配置写 `=m`，
+编完 `find . -name 'rekernel.ko'` 什么都没有；或者编出来了但 `insmod` 报
+`version magic '6.6.118-android15-8-o-4k-Lvdao' should be '6.6.118-android15-8-o-4k'`。
+
+**根因**：
+
+1. 上游 `LKM-Source/Kconfig` 写的是 `bool`，`=m` 也只编成 built-in
+2. 自己编的 `.ko` 的 vermagic 带上了 `-Lvdao`，与内核的 `-4k` 不符
+
+**解法**：直接 `CONFIG_REKERNEL=y` 编进 Image。
+
+```make
+# drivers/rekernel/Makefile
+obj-$(CONFIG_REKERNEL) += rekernel.o
+```
+
+**验证**：
+
+```bash
+adb shell "su -c 'grep -c rekernel /proc/kallsyms'"     # 期望 18
+```
+
+### 9.6 坑：`uname -r` 显示原厂串，以为刷回原厂了
+
+**现象**：明明刷了自编内核，`adb shell uname -r` 却显示
+`6.6.118-android15-8-gc4127a25dcf3-ab15863337-4k`（原厂串）。
+
+**根因**：`device_faker` 模块 / SUSFS 的 `SPOOF_UNAME` 会在**非 root shell**
+里伪装 `uname`。这不是刷机失败。
+
+**可靠判断（三条一起看）**：
+
+```bash
+adb shell "su -c 'cat /proc/version'"
+# → Linux version 6.6.118-android15-8-o-4k (builder@builder) ... #8 ...
+
+adb shell "su -c 'dd if=/dev/block/by-name/boot_a of=/data/local/tmp/b.img bs=1M'"
+adb pull /data/local/tmp/b.img
+# 与 release/out/boot-*.img 比 SHA256
+
+adb shell "su -c 'grep -c rekernel /proc/kallsyms'"
+```
+
+### 9.7 坑：`/proc/config.gz` 不存在
+
+**现象**：`zcat /proc/config.gz` 报 `No such file or directory`，
+以为内核配置没编进去。
+
+**根因**：本机没开 `CONFIG_IKCONFIG_PROC`，所以运行时拿不到配置。
+
+**替代方案**：
+
+| 想查什么 | 用什么 |
+| --- | --- |
+| 编译时的完整配置 | `release/out/config-<时间>.txt` |
+| 某个功能有没有编进去 | `/proc/kallsyms` 搜符号、`/proc/crypto`、`/proc/hmbird_sched/` |
+| 算法 | `cat /sys/block/zram0/comp_algorithm` |
+| 内核真实身份 | `cat /proc/version` |
+
+### 9.8 坑：`make-zram-module.sh` 用相对路径输出，zip 报 `No such file or directory`
+
+**现象**：
+
+```
+zip I/O error: No such file or directory
+zip error: Could not create output file (out/ZRAM_lz4kd_xxx.zip)
+```
+
+**根因**：打包阶段会 `cd "$STAGE"` 进临时目录，此时相对路径 `out/...` 指向了
+临时目录下的 `out/`，不存在。
+
+**解法**：进临时目录之前把输出目录转成绝对路径：
+
+```sh
+mkdir -p "$OUTDIR"
+OUTDIR="$(cd "$OUTDIR" && pwd)"
+```
+
+### 9.9 坑：SUSFS 停在 v2.3.0，BakaSU 新版编不过
+
+**现象**：
+
+```
+../drivers/kernelsu/supercall/dispatch.c:1121:10: error:
+    use of undeclared identifier 'CMD_SUSFS_SET_SUS_PATH_UID_FILTER'
+```
+
+编译日志里还能看到：
+
+```
+-- SUSFS_VERSION: v2.3.0
+```
+
+**根因**：BakaSU 从 35291 起，`dispatch.c` 里直接用
+`CMD_SUSFS_SET_SUS_PATH_UID_FILTER`。这个常量是 **SUSFS v2.4.0** 才加的
+（`#define CMD_SUSFS_SET_SUS_PATH_UID_FILTER 0x55554`）。
+
+而源码树里的 `include/linux/susfs_def.h` 还是 v2.3.0，只有
+`CMD_SUSFS_SET_PRIORITY_UID_FILTER 0x60030`，没有 `0x55554`。
+
+**为什么脚本没自动升级**：`susfs_looks_applied()` 当时只检查
+「`fs/susfs.c` + 两个头文件在不在」，三个文件都在就认为"已经打好了"，
+直接 `跳过重复打补丁`。于是永远停在旧版。
+
+**解法（脚本已修）**：
+
+1. `susfs_looks_applied()` 增加**版本比较**：树里的版本必须 >=
+   `patches/` 快照的版本
+2. 对 2.4.0+ 额外抽查 `CMD_SUSFS_SET_SUS_PATH_UID_FILTER` 是否存在
+3. 版本不够时走 `susfs_upgrade_in_place()`：只覆盖 SUSFS 三个私有文件，
+   再用 `patch --forward` 补缺失的 hook
+
+**手工修法**（脚本失效时）：
+
+```bash
+C=/work/oneplus13/kernel_platform/common
+SNAP=/mnt/d/oneplus13-baka/release/patches/susfs4ksu
+
+cp -f $SNAP/include/linux/susfs.h     $C/include/linux/susfs.h
+cp -f $SNAP/include/linux/susfs_def.h $C/include/linux/susfs_def.h
+cp -f $SNAP/fs/susfs.c                $C/fs/susfs.c
+
+grep -m1 SUSFS_VERSION $C/include/linux/susfs.h
+# 期望：v2.4.0
+grep CMD_SUSFS_SET_SUS_PATH_UID_FILTER $C/include/linux/susfs_def.h
+# 期望：#define CMD_SUSFS_SET_SUS_PATH_UID_FILTER 0x55554
+```
+
+### 9.10 坑：升级 SUSFS 时重打整份补丁 → 代码被插两遍
+
+**现象**（这是 2026-12-03 真实踩到的，不是推演）：
+
+在 2.3.0 的树上想升到 2.4.0，先覆盖了三个私有文件，又跑了一遍
+`patch --forward` 打整份补丁。结果编译报：
+
+```
+fs/namei.c:1767:7:  error: redefinition of 'found_sus_path'
+fs/namei.c:1779:1:  error: redefinition of label 'retry'
+fs/readdir.c:314:22: error: duplicate member 'sb'
+fs/readdir.c:377:1:  error: redefinition of label 'orig_flow'
+security/selinux/hooks.c:6823:12: error: redefinition of 'susfs_selinux_setprocattr'
+```
+
+**根因**：`--forward` 只对「能精确匹配到已应用状态」的 hunk 生效。
+2.3.0 已经改过这些文件，行号漂移了几百到上千行，`patch` 找不到完全匹配的
+反向上下文，就当成"没打过"——**再插一遍**。
+
+**证据**：`git diff --stat fs/namei.c` 显示插入 342 行（正常应该是 ~171 行，
+正好两倍）。
+
+**解法**：
+
+1. **不要重打整份补丁。** 升级只需要覆盖 SUSFS 自己的三个文件：
+   `fs/susfs.c`、`include/linux/susfs.h`、`include/linux/susfs_def.h`。
+   这三个文件里就有 `sus_path_uid_filter` 的全部实现，
+   而各 hook 点的调用代码在 2.3.0 时就已经打进去了。
+2. 如果已经插重了，用备份 diff 精确恢复：
+
+```bash
+cd /work/oneplus13/kernel_platform/common
+
+# ① 把补丁碰过的文件全部还原成原厂
+awk '/^\+\+\+ b\// { sub(/^\+\+\+ b\//,""); print }' \
+    /path/to/50_add_susfs_in_gki-android15-6.6.patch | sort -u |
+while read -r f; do git checkout -- "$f"; done
+
+# ② 从备份 diff 里抽出这些文件的 hunk，重新应用
+python3 - <<'PY'
+import re
+want = set(open('/tmp/touched.txt').read().split())
+text = open('/work/lz4kd-backup/before-susfs24-0058.diff').read()
+out = [p for p in re.split(r'(?m)^(?=diff --git )', text)
+       if (m := re.match(r'diff --git a/(\S+) b/(\S+)', p)) and m.group(2) in want]
+open('/tmp/restore.patch','w').write(''.join(out))
+PY
+
+patch -p1 --forward < /tmp/restore.patch
+```
+
+3. **验证计数回到正常值**：
+
+```bash
+grep -c susfs fs/namei.c                        # 21
+grep -c susfs fs/readdir.c                      # 7
+grep -c susfs_selinux_setprocattr security/selinux/hooks.c   # 2
+```
+
+### 9.11 坑：`patch --dry-run` 报 FAILED，其实 hook 已经在
+
+**现象**：在已经打过旧版 SUSFS 的树上，用 2.4.0 补丁做 dry-run：
+
+```
+checking file fs/namei.c
+7 out of 22 hunks FAILED
+checking file security/selinux/hooks.c
+1 out of 5 hunks FAILED
+```
+
+看起来像补丁打不上，但实际检查源码：
+
+```bash
+grep -c susfs fs/namei.c          # 21
+grep -n susfs_open_redirect_spoof fs/namei.c   # 在
+grep -n handle_selinux_setprocattr security/selinux/hooks.c  # 在
+```
+
+**根因**：旧版补丁已经改过这些文件，行号整体漂移了几百到上千行。
+`patch` 找不到完全匹配的上下文就报 FAILED，但这些改动**已经在文件里了**。
+这是典型的**假阳性**。
+
+**怎么判断真假**：
+
+| 判断方式 | 说明 |
+| --- | --- |
+| 看 `.rej` 内容 | 如果 `.rej` 里的 `+` 行在源文件里已经存在 → 假阳性 |
+| 直接 grep 功能符号 | 比如 `susfs_open_redirect_spoof`、`handle_selinux_setprocattr` |
+| 编译 + 运行验证 | 最终以 `susfs_set_sus_path_uid_filter` 能否工作为准 |
+
+**解法**：不要因为 dry-run 报 FAILED 就放弃。先覆盖 SUSFS 三个私有文件，
+再用 `patch --forward` 打（已应用的 hunk 会自动跳过），最后清理 `.rej`：
+
+```bash
+patch -p1 -F 3 --forward < 50_add_susfs_in_gki-android15-6.6.patch || true
+find . -name '*.rej' -newermt '-5 minutes' -delete
+find . -name '*.orig' -newermt '-5 minutes' -delete
+```
+
+**关键校验**（这三个都在才算真成功）：
+
+```bash
+grep -c CMD_SUSFS_SET_SUS_PATH_UID_FILTER include/linux/susfs_def.h   # ≥1
+grep -c susfs_set_sus_path_uid_filter fs/susfs.c                       # ≥1
+grep -c CMD_SUSFS_SET_SUS_PATH_UID_FILTER drivers/kernelsu/supercall/dispatch.c  # ≥1
+```
+
+### 9.12 坑：`strings Image | grep -qx lz4kd` 永远匹配不到
+
+**现象**：每次打包都报
+
+```
+Image 里缺少算法: lz4kd
+Image 里没找到 Re-Kernel 的启动字符串
+```
+
+但实际查一下，两个都编进去了：
+
+```bash
+nm out/vmlinux | grep -c lz4kd        # 49
+nm out/vmlinux | grep -c rekernel     # 18
+grep -a lz4kd out/arch/arm64/boot/Image | head -1   # 有
+```
+
+**根因**：原来的检测写成
+
+```sh
+strings Image | grep -qx lz4kd
+```
+
+`grep -x` 要求**整行完全等于** `lz4kd`。但 Image 里的字符串是嵌在符号名里的：
+
+```
+lz4kd_alloc_ctx
+lz4kd_compress
+lz4kd_decompress
+...
+```
+
+没有一行是单独的 `lz4kd`，所以永远匹配不到。
+
+**解法**：按可靠性排序，用前两个：
+
+```sh
+# ① 符号表（最可靠，能看到真实函数）
+nm out/vmlinux | grep -q ' lz4kd_'
+
+# ② Image 里找子串（-a 把二进制当文本处理）
+grep -aq lz4kd out/arch/arm64/boot/Image
+
+# ③ .config（只能说明"配置要了"，不能说明"链进去了"）
+grep -q CONFIG_CRYPTO_LZ4KD=y out/.config
+```
+
+Re-Kernel 同理：
+
+```sh
+nm out/vmlinux | grep -q ' rekernel'
+grep -aq "Re:Kernel" out/arch/arm64/boot/Image
+```
+
+**顺带一个知识点**：`Image` 是 `objcopy` 出来的裸二进制，
+`strings` 的默认最小长度是 4，而且会被压缩段干扰。
+对内核镜像做字符串检查，`grep -a` 比 `strings | grep` 稳。

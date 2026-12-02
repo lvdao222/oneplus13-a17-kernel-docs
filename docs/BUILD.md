@@ -361,6 +361,35 @@ PATCHES=/work/oneplus13-baka/release/patches
 
 ### 4.1 SUSFS（隐藏 root 痕迹）
 
+> **版本要求（2026-12-03 实测）**：BakaSU 从 35291 起要求
+> **SUSFS >= v2.4.0**，因为 `dispatch.c` 直接用
+> `CMD_SUSFS_SET_SUS_PATH_UID_FILTER`（`0x55554`），这个常量是 2.4.0 才加的。
+>
+> 用 2.3.0 的 `susfs_def.h` 编译会直接失败：
+>
+> ```
+> error: use of undeclared identifier 'CMD_SUSFS_SET_SUS_PATH_UID_FILTER'
+> ```
+>
+> 先确认版本：
+>
+> ```bash
+> grep -m1 SUSFS_VERSION include/linux/susfs.h
+> # 期望：#define SUSFS_VERSION "v2.4.0"
+> grep CMD_SUSFS_SET_SUS_PATH_UID_FILTER include/linux/susfs_def.h
+> # 期望：#define CMD_SUSFS_SET_SUS_PATH_UID_FILTER 0x55554
+> ```
+>
+> **如果树里是旧版**：只覆盖三个私有文件即可，**不要重打整份补丁**
+> （否则 `fs/namei.c` 会出现重复的 `found_sus_path`，见 PITFALLS 9.10）：
+>
+> ```bash
+> SNAP=/mnt/d/oneplus13-baka/release/patches/susfs4ksu
+> cp -f $SNAP/include/linux/susfs.h     include/linux/susfs.h
+> cp -f $SNAP/include/linux/susfs_def.h include/linux/susfs_def.h
+> cp -f $SNAP/fs/susfs.c                fs/susfs.c
+> ```
+
 ```bash
 cd /work && git clone --depth=20 -b gki-android15-6.6 \
   https://gitlab.com/simonpunk/susfs4ksu.git
@@ -1477,3 +1506,275 @@ PY
 
 echo "生成: $OUT ($(stat -c%s "$OUT") 字节)"
 ```
+
+---
+
+## 13. ZRAM 压缩算法（lz4kd / lz4k / lz4k_oplus）
+
+### 13.1 先搞清楚这台机器的 zram 是谁做的
+
+**不要照抄别的机型。** 一加 13 的 `zram0` 不是通用 `zram.ko` 创建的。
+
+先自己确认一遍（设备已 root）：
+
+```bash
+adb shell "su -c 'ls /vendor_dlkm/lib/modules/ | grep -i zram'"
+# 期望只有这三个：
+#   oplus_bsp_hybridswap_zram.ko
+#   oplus_bsp_zram_opt.ko
+#   oplus_bsp_zsmalloc.ko
+
+adb shell "su -c 'grep -n \"^zram\" /vendor_dlkm/lib/modules/modules.load'"
+# 期望：无输出（通用 zram 根本没被加载）
+
+adb shell "su -c 'cat /proc/modules | grep -i zram'"
+# 期望：oplus_bsp_hybridswap_zram ...
+```
+
+`/dev/zram0` 由 `oplus_bsp_hybridswap_zram.ko` 创建。通用 `zram.ko`
+躺在 `system_dlkm` 里，但 `modules.load` 里没有它。
+
+**所以「编一个 zram.ko 打进模块」这条路是死的**，硬塞还会和 OPLUS 模块抢 zram0。
+
+### 13.2 为什么编进 Image 就够
+
+OPLUS 模块的算法校验只看 crypto：
+
+```c
+// vendor/oplus/kernel/mm/hybridswap_zram/zcomp.c
+bool zcomp_available_algorithm(const char *comp) {
+    return crypto_has_comp(comp, 0, 0) == 1;
+}
+```
+
+`backends[]` 那张表只影响 `cat comp_algorithm` 的显示。只要 crypto 里有
+`lz4kd`，`echo lz4kd > /sys/block/zram0/comp_algorithm` 就能成功。
+
+所以只需要：
+
+1. 把 lz4kd 的源码 + Kconfig + Makefile 打进 `common/`
+2. `CONFIG_CRYPTO_LZ4KD=y`
+3. 编进 Image
+
+不需要 `CONFIG_ZRAM_DEF_COMP`，也不需要任何 `.ko`。
+
+### 13.3 源码从哪来
+
+用 `Numbersf/SukiSU_patch`，脚本里锁了一个验证过的提交：
+
+```bash
+ZRAM_PATCH_REPO="https://github.com/Numbersf/SukiSU_patch.git"
+ZRAM_PATCH_COMMIT="547ae94bcaec53d030398f857950c64662043a5d"
+```
+
+手工做法：
+
+```bash
+cd /work/oneplus13
+git clone https://github.com/Numbersf/SukiSU_patch.git .patches/SukiSU_patch
+cd .patches/SukiSU_patch
+git checkout 547ae94bcaec53d030398f857950c64662043a5d
+
+# 里面通常有 zram/ 或 lz4k/ 目录，把 .c/.h 复制进内核树
+# 具体路径以该提交的实际结构为准
+ls
+```
+
+脚本会自动做这件事（`build/zram.sh` 的 `zram_fetch_patches` / `zram_apply`）。
+
+### 13.4 配置项
+
+```ini
+CONFIG_CRYPTO_LZ4K=y
+CONFIG_CRYPTO_LZ4KD=y
+CONFIG_LZ4KD_COMPRESS=y
+```
+
+`build/config.sh` 里对应：
+
+```bash
+FEAT_ZRAM_LZ4KD=1      # 默认只开这个
+FEAT_ZRAM_LZ4K=0
+FEAT_ZRAM_LZ4K_OPLUS=0
+```
+
+### 13.5 验证（编完先离线查）
+
+```bash
+# 1. Image 里有没有算法符号
+strings out/arch/arm64/boot/Image | grep -c lz4kd
+# 期望：> 0（实测 49 个符号）
+
+# 2. 配置里有没有
+grep -E 'CONFIG_(CRYPTO_LZ4KD|LZ4KD_COMPRESS)' out/.config
+
+# 3. 刷机后在设备上查
+adb shell "su -c 'grep -A2 \"name.*lz4kd\" /proc/crypto'"
+# 期望：name : lz4kd / driver : lz4kd-generic
+```
+
+### 13.6 开机自动切换：`make-zram-module.sh`
+
+编完 Image 后，`build.sh` 会调用 `build/make-zram-module.sh` 生成一个
+**纯脚本**的 KernelSU 模块（里面没有任何 `.ko`）。
+
+```bash
+bash build/make-zram-module.sh out 20261203-1200 lz4kd 9126805504
+#                            ↑输出目录  ↑构建时间  ↑算法  ↑容量(字节)
+```
+
+模块里有：
+
+| 文件 | 作用 |
+| --- | --- |
+| `service.sh` | 开机看门狗：等 `sys.boot_completed=1`，盯 3 分钟，不对就补 |
+| `action.sh` | 管理器里点「执行」= 立刻切一次，不用重启 |
+| `config.prop` | 算法 / 容量 / 优先级 |
+
+装法：
+
+```bash
+adb push out/ZRAM_lz4kd_20261203-1200.zip /data/local/tmp/zram.zip
+adb shell "su -c 'ksud module install /data/local/tmp/zram.zip'"
+adb reboot
+```
+
+重启后验证：
+
+```bash
+adb shell "su -c 'cat /sys/block/zram0/comp_algorithm; cat /proc/swaps; cat /data/local/tmp/zram-algo.log'"
+```
+
+期望：
+
+```
+lzo lzo-rle lz4 zstd lz4k zstdn zstdn_o [lz4kd]
+/dev/block/zram0   partition   8912892   0   100
+... 完成：lz4kd / 9126805504
+... 稳定，退出
+```
+
+**两个必须知道的坑**（详见 PITFALLS.md 第 9 章）：
+
+1. `swapon -p` 不能走 BusyBox（不支持 `-p`），必须显式用 `/system/bin/swapon`
+2. 系统自己的 `mmd_setup` 会在开机时抢 zram，所以必须用看门狗而不是一次性设置
+
+---
+
+## 14. Re-Kernel（墓碑加速）
+
+### 14.1 它是什么
+
+`Sakion-Team/Re-Kernel` 给「墓碑」类工具（Thanox / 黑阈 / Scene）提供内核级支持，
+让被冻结的进程更快被回收、被唤醒时更快恢复。
+
+它**不改善续航，也不影响 FCM 推送**（推送是网络唤醒路径）。
+
+### 14.2 为什么必须 `=y`，不能出 `.ko`
+
+| 尝试 | 结果 |
+| --- | --- |
+| `CONFIG_REKERNEL=m` | 上游 `LKM-Source/Kconfig` 写的是 `bool` 不是 `tristate`，`=m` 也只编成 built-in |
+| 改 `tristate` + `=m` | 能出 `rekernel.ko`，但 vermagic 是 `6.6.118-android15-8-o-4k-Lvdao`，与内核 `-4k` 不符，`insmod` 报 version magic 错 |
+| `CONFIG_REKERNEL=y` | ✅ 开机即有 |
+
+### 14.3 手工集成步骤
+
+```bash
+cd /work/oneplus13
+git clone https://github.com/Sakion-Team/Re-Kernel.git .patches/Re-Kernel
+
+# 只取 LKM-Source
+cp -a .patches/Re-Kernel/LKM-Source kernel_platform/common/drivers/rekernel
+```
+
+改 `kernel_platform/common/drivers/rekernel/Makefile`：
+
+```make
+# 上游是 obj-m := rekernel.o（配合 bool 也能编进去，但语义不对）
+obj-$(CONFIG_REKERNEL) += rekernel.o
+```
+
+在 `drivers/Kconfig` 里挂上：
+
+```kconfig
+source "drivers/rekernel/Kconfig"
+```
+
+在 `drivers/Makefile` 里挂上：
+
+```make
+obj-$(CONFIG_REKERNEL) += rekernel/
+```
+
+配置：
+
+```ini
+CONFIG_REKERNEL=y
+```
+
+### 14.4 验证
+
+```bash
+# 离线
+strings out/arch/arm64/boot/Image | grep "Thank you for choosing Re:Kernel"
+
+# 设备上
+adb shell "su -c 'grep -c rekernel /proc/kallsyms'"
+# 期望：18
+
+adb shell "su -c 'grep -E \"start_rekernel|rekernel_netlink_start\" /proc/kallsyms'"
+```
+
+> 上游 README 明确警告：装错可能开不了机。第一次建议先编一个不开
+> Re-Kernel 的版本垫底，确认能开机再开。
+
+---
+
+## 15. 内核模块实现方式：KPM / KPN
+
+### 15.1 区别
+
+| 方式 | 工具 | 做什么 | 风险 |
+| --- | --- | --- | --- |
+| `N/A` | 无 | 不处理（默认） | 无 |
+| `KPN` | `kptools` | 给编好的 Image 打 KernelPatch-Next 补丁（APatch 系） | 低（纯二进制补丁，不改源码） |
+| `KPM` | `patch_linux` | 打 KernelPatch 补丁 | 中（需要源码里有对应支持） |
+
+`build/config.sh`：
+
+```bash
+KPM_MODE="N/A"     # N/A / KPN / KPM
+KPN_TOOLS_DIR=""   # 留空 = 用 patches/kpn/ 里的工具
+```
+
+### 15.2 工具放哪
+
+脚本按这个顺序找：
+
+1. `KPN_TOOLS_DIR` 指定的目录
+2. `patches/kpn/`（仓库自带）
+3. 都没有 → 报错
+
+需要的文件：
+
+```
+patches/kpn/kptools-linux     (x86-64)
+patches/kpn/kpimg-linux
+patches/kpn/patch_linux
+```
+
+### 15.3 重要：门禁顺序
+
+KPN / KPM 会改动 Image 本身，**打完补丁后 ABI 门禁的结论会失真**。
+所以 `build.sh` 把门禁挪到打补丁**之前**做。
+
+### 15.4 架构限制
+
+`kptools` 是 x86-64 的，只能在 x86 的 WSL / Linux 上跑。
+在 ARM 机器上会明确报错，不会静默失败。
+
+### 15.5 现状
+
+工具已放进 `patches/kpn/`，但 `KPM_MODE` 默认是 `N/A`，
+**没有在真机上验证过 KPN / KPM**。想试就把 `KPM_MODE` 改成 `KPN` 再编。

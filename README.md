@@ -24,6 +24,23 @@
 | [docs/BUILD.md](docs/BUILD.md) | 想自己编的人 | 从装 WSL 开始的全步骤，照做即可 |
 | [docs/PITFALLS.md](docs/PITFALLS.md) | 想搞懂原理的人 | 每个坑的现象、根因、解法、怎么避免 |
 
+**本轮（2026-12-03）新增：**
+
+- [docs/BUILD.md 第 13 章](docs/BUILD.md) — ZRAM 换 lz4kd 的完整流程
+- [docs/BUILD.md 第 14 章](docs/BUILD.md) — Re-Kernel 集成（为什么必须 `=y`）
+- [docs/BUILD.md 第 15 章](docs/BUILD.md) — KPM / KPN 内核模块实现方式
+- [docs/PITFALLS.md 第九部分](docs/PITFALLS.md) — ZRAM / Re-Kernel / 版本串的 8 个新坑
+- [docs/BEGINNER.md 第 10 章](docs/BEGINNER.md) — 用初中生能懂的话讲 ZRAM
+
+**脚本：**
+
+| 脚本 | 用途 |
+| --- | --- |
+| `build/wizard.sh` | 向导式编译：中文提问，回车用默认值，自动生成临时配置 |
+| `build/build.sh` | 真正的编译流程（13 步，带进度条） |
+| `build/make-zram-module.sh` | 生成「开机切换 zram 算法」的纯脚本模块 |
+| `flash/flash.ps1 -Mode Verify` | 刷后自检：内核身份 / 哈希 / lz4kd / Re-Kernel / 六项功能 |
+
 补丁和配置片段都在 [`patches/`](patches/)，可以直接拿去用：
 
 | 内容 | 位置 |
