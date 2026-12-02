@@ -1584,6 +1584,7 @@ adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic|
 | 44 | 升级 SUSFS 时重打整份补丁 | 致命 | 代码被插两遍，`redefinition` | 只覆盖三个私有文件（9.10） |
 | 45 | `strings Image \| grep -qx lz4kd` | 判断 | 永远匹配不到，误报"没编进去" | 用 `nm vmlinux` + `grep -a`（9.12） |
 | 46 | 把自编内核命名成 `boot_backup_stock` | **致命** | 救砖时刷的是自编内核，救不回来 | 按 banner 校验 `kleaf@build-host`（9.13） |
+| 47 | `zram.sh` 在第 7 步才 source，第 1 步就调用 | 静默 | 摘要少一行，看不出 ZRAM 开没开 | 三个 source 提到环境检查之前（9.14） |
 
 ---
 
@@ -2276,3 +2277,47 @@ B8360295...493BD4  stock_boot.img
 
 **教训**：`dd` 只能备份"现在是什么"，不能备份"原来是什么"。
 第一次刷机之前那一份才是原厂，之后所有"备份"都是自编的。
+
+### 9.14 坑：`build.sh --dry-run` 报 `zram_any_enabled: command not found`
+
+**现象**：
+
+```
+[ 1/13] 检查编译环境
+   ✔ 功能组合 : BBG NETFILTER CCM UNICODE HMBIRD DROIDSPACES SUSFS ZRAM-LZ4KD REKERNEL
+build/build.sh: line 266: zram_any_enabled: command not found
+```
+
+**根因**：函数定义在 `build/zram.sh` 里，但 `build.sh` 直到**第 7 步**
+（打功能补丁）才 `source` 它。而第 1 步打印"功能组合"摘要时就要调用
+`zram_any_enabled`，那时函数还不存在。
+
+`rekernel.sh` / `kpm.sh` 同理。
+
+**为什么之前没发现**：这个报错不致命（`if` 条件失败就当 false 跳过），
+所以正常编译还能跑完，只是摘要里少一行 `ZRAM : 目标算法 lz4kd`。
+只有仔细看 dry-run 输出才会注意到。
+
+**解法**：把三个 `source` 提到脚本前面（环境检查之前）。这三个文件
+只定义函数和默认变量，没有副作用，提前 source 是安全的。
+
+```bash
+# 在 step "检查编译环境" 之前
+source "$SCRIPT_DIR/zram.sh"
+source "$SCRIPT_DIR/rekernel.sh"
+source "$SCRIPT_DIR/kpm.sh"
+```
+
+同时删掉第 7 步里重复的那三行——留着不会报错，但会让人误以为
+必须在那里才 source。
+
+**验证**：
+
+```bash
+bash build/build.sh --dry-run 2>&1 | head -14
+# 应看到：
+#   ✔ 功能组合 : ... ZRAM-LZ4KD REKERNEL
+#   · ZRAM     : 目标算法 lz4kd
+#   · Re-Kernel: 编进 Image（CONFIG_REKERNEL=y）
+# 且没有任何 command not found
+```

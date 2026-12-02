@@ -1124,6 +1124,8 @@ $t=[Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes('boot.i
 | `repo sync` 一直卡 0% | 网络 / 代理 | 换网络；`-j4` |
 | `Permission denied (publickey)` | 用了 SSH 地址 | 全部换 HTTPS 地址 |
 | `KernelSU: version mismatch` | `KSU_VERSION` 不对 | 见 3.5；应为 `30700 + 提交数`（当前 35294） |
+| `zram_any_enabled: command not found` | 函数定义在 `zram.sh`，但 source 得太晚 | 见 PITFALLS 9.14；把三个 `source` 提到环境检查之前 |
+| `这个文件是自编内核，不是原厂 boot` | 救砖时选错了镜像 | 见 10.1；用固件包里的 `images/boot.img` |
 
 ---
 
