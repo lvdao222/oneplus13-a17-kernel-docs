@@ -1586,6 +1586,7 @@ adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic|
 | 46 | 把自编内核命名成 `boot_backup_stock` | **致命** | 救砖时刷的是自编内核，救不回来 | 按 banner 校验 `kleaf@build-host`（9.13） |
 | 47 | `zram.sh` 在第 7 步才 source，第 1 步就调用 | 静默 | 摘要少一行，看不出 ZRAM 开没开 | 三个 source 提到环境检查之前（9.14） |
 | 48 | 用 `getprop verifiedbootstate` 判断是否解锁 | 判断 | SUSFS 伪装成 green，误以为没解锁 | 看 `fastboot getvar unlocked`，或"能刷就是解锁了"（9.15） |
+| 49 | 用"dd 有没有报错"判断 BBG 是否生效 | 判断 | 报错是 EPERM 不是 EACCES，grep 匹配不到，结论反了 | 比写前/写后的 SHA256（9.16） |
 
 ---
 
@@ -2359,3 +2360,60 @@ susfs:[0][1910][susfs_set_cmdline_or_bootconfig] CMD_SUSFS_SET_CMDLINE_OR_BOOTCO
 
 **别做的事**：看到 `green` 就以为没解锁，然后跑去 `fastboot flashing unlock`
 ——那会**清空全部数据**，而且本来就不需要。
+
+### 9.16 坑：用"命令有没有报错"判断 BBG 是否生效
+
+**现象**：验证 BBG（基带保护）时跑：
+
+```sh
+dd if=/dev/zero of=/dev/block/by-name/modem_a bs=512 count=1 2>&1 | grep 'Permission denied'
+```
+
+没有输出，于是判断"BBG 没生效，modem 分区被写了"。
+
+**实际是被拦住了**。`dd` 的报错是：
+
+```
+dd: /dev/block/by-name/modem_a: write error: Operation not permitted
+```
+
+是 `Operation not permitted`（EPERM，内核 LSM 拦的），
+不是 `Permission denied`（EACCES，文件权限拦的）。
+`grep` 匹配错了字符串，于是"没输出 = 没拦住"，结论正好反了。
+
+**更糟的是**：`dd` 的进度信息写在 stderr，管道一接 `grep` 就容易丢，
+你甚至看不到 `0 bytes copied`。
+
+**正确做法：比哈希，不比报错。**
+
+```sh
+# 1. 写之前
+dd if=/dev/block/by-name/modem_a bs=1M count=1 2>/dev/null | sha256sum
+# → bda72ba375324f98435a112b19df924f73f75914a1885d1f8d33207f0e082092
+
+# 2. 尝试写
+dd if=/dev/zero of=/dev/block/by-name/modem_a bs=512 count=1 conv=fsync
+# → dd: ...: write error: Operation not permitted
+
+# 3. 写之后
+dd if=/dev/block/by-name/modem_a bs=1M count=1 2>/dev/null | sha256sum
+# → bda72ba375324f98435a112b19df924f73f75914a1885d1f8d33207f0e082092  ← 完全一样
+```
+
+**哈希不变 = 一个字节都没写进去 = 拦截成功。**
+
+这是唯一可靠的判据。命令报什么错、返回什么码，都可能骗你。
+
+**顺带**：BBG 连 root 域（`u:r:ksu:s0`）都拦。这是设计如此——
+它的目标是"就算你有 root，也别想格式化基带"。所以别用 root 身份测试
+然后得出"BBG 没用"的结论，那恰恰证明了它在工作。
+
+**2026-12-03 实测数据**：
+
+```
+写前 SHA256: bda72ba375324f98435a112b19df924f73f75914a1885d1f8d33207f0e082092
+dd 输出    : write error: Operation not permitted
+写后 SHA256: bda72ba375324f98435a112b19df924f73f75914a1885d1f8d33207f0e082092
+基带版本   : Q_V1_P14,Q_V1_P14（正常）
+分区大小   : 367001600 B（未变）
+```
