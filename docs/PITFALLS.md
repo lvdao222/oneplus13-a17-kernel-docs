@@ -1587,6 +1587,7 @@ adb shell su -c 'dmesg | grep -cE "Unable to handle|Internal error|Kernel panic|
 | 47 | `zram.sh` 在第 7 步才 source，第 1 步就调用 | 静默 | 摘要少一行，看不出 ZRAM 开没开 | 三个 source 提到环境检查之前（9.14） |
 | 48 | 用 `getprop verifiedbootstate` 判断是否解锁 | 判断 | SUSFS 伪装成 green，误以为没解锁 | 看 `fastboot getvar unlocked`，或"能刷就是解锁了"（9.15） |
 | 49 | 用"dd 有没有报错"判断 BBG 是否生效 | 判断 | 报错是 EPERM 不是 EACCES，grep 匹配不到，结论反了 | 比写前/写后的 SHA256（9.16） |
+| 50 | `su -c 'dd ... of=/sdcard/x.img'` | 静默 | ksu 域下 /sdcard 链断，备份静默失败 | 用 `/data/local/tmp`（9.17） |
 
 ---
 
@@ -2417,3 +2418,50 @@ dd 输出    : write error: Operation not permitted
 基带版本   : Q_V1_P14,Q_V1_P14（正常）
 分区大小   : 367001600 B（未变）
 ```
+
+### 9.17 坑：`su -c 'dd ... of=/sdcard/xxx.img'` 报 `No such file or directory`
+
+**现象**：
+
+```bash
+adb shell "su -c 'dd if=/dev/block/by-name/boot_a of=/sdcard/_bak.img bs=1M'"
+# dd: /sdcard/_bak.img: No such file or directory
+# 0 bytes copied
+```
+
+**根因**：`su` 出来的 shell 在 `u:r:ksu:s0` 域。SUSFS 的 `SUS_MOUNT` /
+`SUS_PATH` 把 `/sdcard` 这条链做了重定向：
+
+```
+/sdcard -> /storage/self/primary
+```
+
+在普通 shell 里这条链是通的（Android 的 `sdcardfs`/FUSE 挂载），
+但在 ksu 域里 `/storage/self/primary` 不可见，于是 `dd` 找不到目标。
+
+注意报错是 `No such file or directory`（ENOENT），**不是** `Permission denied`。
+这个区别很重要：看到 ENOENT 要想到"路径不存在"，而不是"权限不够"。
+
+**解法**：改用 `/data/local/tmp`，它在所有域都可写：
+
+```bash
+adb shell "su -c 'dd if=/dev/block/by-name/boot_a of=/data/local/tmp/_bak.img bs=1M'"
+adb pull /data/local/tmp/_bak.img
+adb shell "rm -f /data/local/tmp/_bak.img"
+```
+
+**验证**：
+
+```bash
+adb shell "su -c 'dd if=/dev/block/by-name/boot_a of=/data/local/tmp/_t.img bs=1M'"
+# 96+0 records in
+# 96+0 records out
+# 100663296 bytes (96 M) copied
+```
+
+**`flash.ps1` 已修**（2026-12-03）：`Backup-Boot` 和 `Invoke-Verify`
+现在都用 `/data/local/tmp`，并且改成"看输出里有没有 `bytes copied`"
+而不是只看退出码——`dd` 失败时退出码可能被 `su` 吞掉。
+
+**顺带**：这个问题是间歇性的。SUSFS 的 mount 隐藏有时序，
+刚开机时可能还通，跑一会儿就断了。所以**不要用"上次能跑"来推断"这次也行"**。
