@@ -1,7 +1,25 @@
-# 编译文档 —— OnePlus 13（CPH2653 / sun / SM8750）Android 17 自定义内核
+# 编译文档 —— OnePlus 13 多管理器（手工流程）
 
-本文只讲**怎么把内核编出来**。从装系统开始，一步一步，照做即可。
-踩坑过程、为什么这么做，看 [PITFALLS.md](PITFALLS.md)。完全不懂 Linux 的话先看 [BEGINNER.md](BEGINNER.md)。
+本文是**手工编译教程**，不依赖仓库里的任何自动化脚本。
+先选一条路线：
+
+| 管理器 | 驱动集成 | Hook / SUSFS | 教程 |
+| --- | --- | --- | --- |
+| BakaSU | CI 同源 commit | inline | [BUILD-BAKASU.md](BUILD-BAKASU.md) |
+| SukiSU Nova | `builtin-new` | SUSFS inline | [BUILD-SUKISU.md](BUILD-SUKISU.md) |
+| FinaSU | `v2.0.2` | Tracepoint + SUSFS | [BUILD-FINASU.md](BUILD-FINASU.md) |
+
+本文第 1~2、4~10 章是三个管理器**共用**的：环境、源码、公共补丁、配置、编译、
+ABI 门禁、打包、刷机、验收。管理器挂接看对应分教程，本文不再重复驱动安装细节。
+
+> 本文只讲手工流程，不维护本地自动化脚本。
+> 命令里的 `/work/oneplus13` 是示例源码目录。BakaSU / SukiSU / FinaSU 建议分别使用
+> `/work/oneplus13-bakasu`、`/work/oneplus13-sukisu`、`/work/oneplus13-finasu`，
+> 其余章节按自己的路径替换。
+
+本文讲内核**手工**怎么编出来，以及每一步背后的原因。
+踩坑过程、为什么这么做，看 [PITFALLS.md](PITFALLS.md)。
+功能说明看 [BEGINNER.md](BEGINNER.md)。
 
 ---
 
@@ -191,164 +209,22 @@ git -C .repo/manifests rev-parse HEAD
 
 ---
 
-## 3. 安装 BakaSU（管理器内核）
+## 3. 挂接管理器
 
-BakaSU 是 KernelSU 的一个分支，提供 root 和模块管理。它不在 OnePlus 的源码里，
-要单独拿。
+三个上游都提供官方 `kernel/setup.sh`，负责克隆驱动、建立
+`drivers/kernelsu` 软链、修改 `drivers/Makefile` 和 `drivers/Kconfig`。
 
-### 3.1 拿源码
+按你要编的管理器选择一份分教程：
 
-```bash
-cd /work/oneplus13
-# blobless clone：拿到完整提交历史，但不下文件内容，约 30 秒
-git clone --filter=blob:none https://github.com/Baka-SU/BakaSU.git /work/bakasu-mirror
-```
+| 管理器 | 教程 | 官方入口 |
+| --- | --- | --- |
+| BakaSU | [BUILD-BAKASU.md](BUILD-BAKASU.md) | <https://bakasu.org/guide/build> |
+| SukiSU Nova | [BUILD-SUKISU.md](BUILD-SUKISU.md) | <https://sukisu.org/guide/how-to-integrate> |
+| FinaSU | [BUILD-FINASU.md](BUILD-FINASU.md) | <https://github.com/LyraVoid/FinaSU/blob/master/docs/builtin-integration.md> |
 
-> 仓库地址是 `Baka-SU/BakaSU`，分支 `main`。
-> 网上有些教程写 `Numbersf/BakaSU` + 分支 `BakaSU`，那是**旧地址，现在 404**。
-
-**为什么要完整历史，而不是 `--depth=1`：**
-
-`KSU_VERSION = 30700 + 提交数`。用 `--depth=1` 克隆，提交数永远是 1，
-算出来是 30701 —— 和管理器差了三万多个版本号，管理器会直接报版本不匹配。
-
-必须能 `git rev-list --count HEAD` 数到全部 4592 个提交。`--filter=blob:none`
-只跳过文件内容，提交历史是完整的，体积还小。
-
-### 3.1b 选哪一次提交：跟最新成功的 CI 走
-
-管理器 APK 和内核驱动**必须来自同一个 commit**。做法：
-
-```bash
-# 看 main 上最近成功的 build-manager CI
-gh api "repos/Baka-SU/BakaSU/actions/workflows/build-manager.yml/runs?branch=main&status=success&event=push&per_page=5" \
-  --jq '.workflow_runs[] | [.id, .head_sha, .created_at] | @tsv'
-```
-
-输出第一行就是最新一次。它的 `head_sha` 就是你要 checkout 的 commit，
-它的 `id` 就是要去下载 APK 的 run。两边同源，版本号必然一致。
-
-```bash
-cd /work/bakasu-mirror
-git checkout 6a9851e06ef5173af3f9b4c22231817bec5bb828
-git rev-list --count HEAD      # → 4592
-git describe --tags --always --abbrev=0   # → v4.2.0-rc3
-```
-
-如果这次 CI 的代码编译内核失败，就往回退一个 run（`933b5cba`、`fad39fbe`…），
-重新算版本号。`build/build.sh` 会自动做这件事，最多退 5 次。
-
-### 3.2 复制进内核树
-
-```bash
-KSU=/work/oneplus13/kernel_platform/common/drivers/kernelsu
-mkdir -p "$KSU"
-# 用 archive 导出，比 cp -a 干净（不会带 .git，也不会带工作区改动）
-git -C /work/bakasu-mirror archive 6a9851e06ef5173af3f9b4c22231817bec5bb828 kernel uapi \
-  | tar -x -C /tmp/bakasu-export
-cp -a /tmp/bakasu-export/kernel/. "$KSU/"
-cp -a /tmp/bakasu-export/uapi "$KSU/uapi"
-```
-
-### 3.3 删掉 `.git`
-
-```bash
-rm -rf "$KSU/.git"
-```
-
-**这一步不能省**。上游 `Kbuild` 会用 `git rev-list --count HEAD` 算版本号，
-把 `.git` 一起复制进来会让它算出一个错误的版本，管理器会提示"内核版本不匹配"。
-
-### 3.4 修 `include/uapi` 断链
-
-```bash
-ls -l "$KSU/include/uapi"
-```
-
-上游这个软链指向 `../../uapi`，复制进来后指向的位置是错的。改成：
-
-```bash
-rm -f "$KSU/include/uapi"
-ln -s ../uapi "$KSU/include/uapi"
-```
-
-不修的话编译会报：
-
-```
-fatal error: 'uapi/app_profile.h' file not found
-fatal error: 'uapi/supercall.h' file not found
-```
-
-### 3.5 把 `Kbuild` 改成不依赖 git
-
-打开 `$KSU/Kbuild`，找到这几行（行号可能略有不同）：
-
-```make
-KSU_SRC := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
-LOCAL_GIT_EXISTS := $(shell test -e $(KSU_SRC)/../.git && echo 1 || echo 0)
-$(error You should use $(REPO_NAME) as a git submodule instead of copying code directly)
-$(shell cd $(KSU_SRC); [ -f ../.git/shallow ] && $(GIT_BIN) fetch --unshallow)
-KSU_LOCAL_VERSION := $(shell cd $(KSU_SRC); $(GIT_BIN) rev-list --count HEAD)
-KSU_VERSION := $(shell expr 30000 + $(KSU_LOCAL_VERSION) + 700)
-KSU_TAG_NAME := $(shell cd $(KSU_SRC); $(GIT_BIN) describe --abbrev=0 --tags ...)
-KSU_COMMIT_SHA := $(shell cd $(KSU_SRC); $(GIT_BIN) rev-parse --short=8 HEAD ...)
-```
-
-全部换成固定值：
-
-```make
-KSU_SRC := $(srctree)/$(src)
-
-LOCAL_GIT_EXISTS := 1
-KSU_LOCAL_VERSION := 4594          # 随 CI 变，这里只是举例
-KSU_VERSION := 35294
-KSU_TAG_NAME := v4.2.0-rc3
-KSU_COMMIT_SHA := 8f80c067
-KSU_BRANCH_NAME := main
-```
-
-同时删掉这两段（否则会 `$(error)` 或读到错误值）：
-
-```make
-# 删掉：必须是 git submodule 的检查
-ifeq ($(LOCAL_GIT_EXISTS),0)
-$(info -- Can't find $(REPO_NAME) git submodule!)
-$(error You should use $(REPO_NAME) as a git submodule instead of copying code directly)
-endif
-
-# 删掉：工作区有改动就改 SHA 的那段
-ifneq ($(shell cd $(KSU_SRC); $(GIT_BIN) diff-index --quiet HEAD; echo $$?),0)
-KSU_COMMIT_SHA := ...
-endif
-```
-
-**`KSU_VERSION` 的算法是 `30700 + 提交数`，不是随便填的常数。**
-`35294` = `30700 + 4594`，对应 `v4.2.0-rc3` 的 `8f80c067`（设备现跑的这版）。
-
-> 历史值：`35292` = `30700 + 4592`，对应 `6a9851e0`。这个数每天都在变，
-> **不要抄本文档里的数字**，用 `git rev-list --count HEAD` 自己算。
-
-这个数字**必须**和你要装的管理器 APK 的 `versionCode` 完全一致，否则管理器首页会提示
-`require_kernel_version` / `require_manager_version`。
-
-> 正确做法不是手抄常数，而是让脚本从 commit 算出来（见 3.8）。
-> 手抄数字在你换 commit 的那一刻就过期了。
-
-### 3.6 挂进 Kbuild
-
-`kernel_platform/common/drivers/Makefile` 末尾加一行：
-
-```make
-obj-$(CONFIG_KSU) += kernelsu/
-```
-
-`kernel_platform/common/drivers/Kconfig` 的 `endmenu` **之前**加一行：
-
-```kconfig
-source "drivers/kernelsu/Kconfig"
-```
-
-> 顺序很重要：`source` 必须写在 `endmenu` 之前，否则 Kconfig 语法错误。
+挂接完成后回到本文第 4 章继续打公共补丁。不要在 `drivers/kernelsu` 里
+同时放两套驱动，也不要把驱动源码复制出来后删掉 `.git`；版本号和
+`KernelSU version full` 都依赖这个 checkout。
 
 ---
 
@@ -359,7 +235,7 @@ source "drivers/kernelsu/Kconfig"
 ```bash
 cd /work/oneplus13/kernel_platform/common
 # 本仓库的 patches 目录（换成你 clone 下来的实际路径）
-PATCHES=/work/oneplus13-baka/release/patches
+PATCHES=/path/to/oneplus13-tutorial/patches
 ```
 
 ### 4.1 SUSFS（隐藏 root 痕迹）
@@ -387,21 +263,19 @@ PATCHES=/work/oneplus13-baka/release/patches
 > （否则 `fs/namei.c` 会出现重复的 `found_sus_path`，见 PITFALLS 9.10）：
 >
 > ```bash
-> SNAP=/mnt/d/oneplus13-baka/release/patches/susfs4ksu
+> SNAP="$PATCHES/susfs4ksu"
 > cp -f $SNAP/include/linux/susfs.h     include/linux/susfs.h
 > cp -f $SNAP/include/linux/susfs_def.h include/linux/susfs_def.h
 > cp -f $SNAP/fs/susfs.c                fs/susfs.c
 > ```
 
 ```bash
-cd /work && git clone --depth=20 -b gki-android15-6.6 \
-  https://gitlab.com/simonpunk/susfs4ksu.git
-
+PATCHES=/path/to/oneplus13-tutorial/patches
 cd /work/oneplus13/kernel_platform/common
-S=/work/susfs4ksu/kernel_patches
-patch -p1 -F 3 --forward < $S/50_add_susfs_in_gki-android15-6.6.patch
-cp -a $S/fs/. fs/
-cp -a $S/include/linux/. include/linux/
+
+patch -p1 -F 3 --forward < "$PATCHES/50_add_susfs_in_gki-android15-6.6.patch"
+cp -a "$PATCHES/susfs4ksu/fs/." fs/
+cp -a "$PATCHES/susfs4ksu/include/linux/." include/linux/
 ```
 
 `susfs4ksu` 的 `fs/susfs.c` 和 `include/linux/susfs*.h` 是**新增文件**，不在 patch 里，
@@ -409,30 +283,22 @@ cp -a $S/include/linux/. include/linux/
 
 上游：`simonpunk/susfs4ksu`，分支 `gki-android15-6.6`。
 
-**默认拉最新，打不上才回退。** 上游 `lvdao222/A_lvdao_gki` 的云编译工作流就是这个
-语义（`SUSFS_META`），本地脚本照搬了同一套逻辑：
+手工教程**固定使用快照**，不要一边编译一边追最新。本次三个管理器都使用
+`patches/` 里的 v2.4.0 快照，来源 commit：
 
-1. clone 上游最新，先 `patch --dry-run`（一个字节都不写）
-2. dry-run 过了才真打；真打中途失败会**把这次改过的文件还原**，不留半成品
-3. 打不上就 `git checkout HEAD~1` 再试，最多退 `SUSFS_MAX_ROLLBACK`（默认 3）次
-4. 编译阶段如果发现"补丁能打但编不过"，还会继续往回退
-5. 全都打不上，才用 `release/patches/` 里快照的那一版；快照也打不上就硬失败
+```text
+27dd26e169d1ccec7b4d48bb2d157aaa90bb18a5
+```
 
-对应 `build/config.sh` 的开关：
-
-| 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `SUSFS_SOURCE` | `latest` | `latest` 跟上游 / `pinned` 只用快照 |
-| `SUSFS_USE_DEV` | `0` | 1 = 改用 `-dev` 分支 |
-| `SUSFS_COMMIT` | 空 | 填 40 位哈希就锁死，不再跟最新 |
-| `SUSFS_MAX_ROLLBACK` | `3` | 最多往回退几版 |
-| `SUSFS_CLONE_DEPTH` | `0` | 0 = 自动（回退次数 + 6） |
-
-想复现某一次编译，把 commit 钉死：
+如果想先验证补丁能否干净应用，可以先做 dry-run：
 
 ```bash
-SUSFS_COMMIT="27dd26e169d1ccec7b4d48bb2d157aaa90bb18a5"   # v2.4.0
+patch -p1 -F 3 --dry-run < "$PATCHES/50_add_susfs_in_gki-android15-6.6.patch"
 ```
+
+dry-run 通过再正式打。正式打失败时，用 `git checkout -- <被改文件>` 还原并清掉
+`.rej`，不要在半成品源码树上继续叠补丁。要跟上游新版本时，先在临时目录里
+clone 和 dry-run，不要把“最新”直接覆盖到当前源码树。
 
 当前快照是 **v2.4.0**（`27dd26e1`，2026-11-28），补丁 3422 行。
 相比 v2.3.0 的主要变化：
@@ -582,7 +448,7 @@ int same_magic(const char *amagic, const char *bmagic, bool has_crcs)
 `Linux version 6.6.118-android15-8-o-4k (root@你的电脑名) ...`
 括号里那一段默认是"用户名@主机名"。如果你会把内核发出去，它会暴露电脑名。
 
-编译前设两个环境变量就能换掉（脚本里对应 `config.sh` 的 `BUILD_USER_NAME`）：
+编译前设两个环境变量就能换掉：
 
 ```bash
 export KBUILD_BUILD_USER=builder
@@ -637,7 +503,7 @@ export KBUILD_BUILD_HOST=builder
 ```
 
 **为什么**：`struct task_struct` 的布局是 ABI 的一部分，厂商模块按固定偏移读字段。
-直接开 `CONFIG_SYSVIPC` 会插两个成员进去，后面所有字段偏移全变 → 1080 个模块全错位
+直接开 `CONFIG_SYSVIPC` 会插两个成员进去，后面所有字段偏移全变 → 全部厂商模块错位
 → 卡第一屏。Android 预留了 `ANDROID_KABI_RESERVE(1..8)` 八个 8 字节槽位，
 专门给这种情况用。
 
@@ -669,7 +535,7 @@ static __maybe_unused void susfs_restore_creds(struct cred *orig_cred) { ... }
 error: unused function 'susfs_switch_to_ksu_domain' [-Werror,-Wunused-function]
 ```
 
-> `build/fixups.sh` 会自动判断版本：v2.4.x 以上跳过，v2.3.x 才加。
+> 这里按版本手工判断：v2.4.x 及以上跳过，v2.3.x 才需要加。
 
 ---
 
@@ -691,7 +557,7 @@ cd /work/oneplus13/kernel_platform/common
 # 从 boot.img 里切出 kernel 段（header 4096 字节，偏移 8 处是 kernel_size）
 python3 - <<'PY'
 import struct
-src = '/mnt/d/OOS/17.0.0.102/images/boot.img'
+src = '/path/to/firmware/images/boot.img'
 raw = open(src, 'rb').read()
 h = raw[:4096]
 ksize, = struct.unpack('<I', h[8:12])
@@ -708,7 +574,9 @@ grep -c '^CONFIG_' /tmp/stock17.cfg
 
 ### 6.3 合并功能配置片段
 
-在 `arch/arm64/configs/gki_defconfig` 末尾追加。下面是**全功能版**用的：
+在 `arch/arm64/configs/gki_defconfig` 末尾追加。下面以 **BakaSU** 为例；
+编 SukiSU / FinaSU 时，把 `BakaSU` 和 `SUSFS` 段替换成对应分教程里的配置，
+后面的 NETFILTER / BBRv3 / UNICODE / HMBIRD / DROID SPACES 公共项保留。
 
 ```text
 # --- BakaSU ---
@@ -866,6 +734,7 @@ done
 ```
 
 12 行全是 `OK` 才能继续。任何一行 `MISS` 都说明补丁没打上或 Kconfig 没挂进去。
+SukiSU 教程明确关闭 BBG，检查时跳过 `CONFIG_BBG`，其余 11 行应为 `OK`。
 
 ### 6.6 和原厂配置对比（推荐）
 
@@ -875,7 +744,8 @@ comm -23 <(grep '^CONFIG_.*=y$' /tmp/stock17.cfg | sort -u) \
          <(grep '^CONFIG_.*=y$' out/.config  | sort -u)
 ```
 
-有输出就说明降级了原厂功能。本次全功能版的对比结果：**0 项降级**。
+有输出就说明降级了原厂功能。BakaSU / FinaSU 的全功能版对比结果是 **0 项降级**；
+SukiSU 会看到 `CONFIG_BBG` 差异，这是教程主动关闭的预期结果。
 
 ---
 
@@ -923,6 +793,9 @@ done
 
 ### 7.2 编译耗时参考
 
+> 这组数字是**手工流程**（保留 `out/` 做增量）的历史记录。如果改配置、换补丁
+> 或先清了 `out/`，会触发全量编译；这台机械盘上实测约 9~10 分钟。
+
 | 硬件 | 首次编译 | 增量 |
 | --- | --- | --- |
 | 12 核 + 机械盘 | 约 35~60 分钟 | 2~10 分钟 |
@@ -942,13 +815,14 @@ done
 
 ### 8.2 从原厂固件解出三个分区的模块
 
-开机一共加载 **1080** 个模块，分布在三处：
+开机一般加载 **1080~1082** 个模块，数量随固件包略有变化。本次
+`17.0.1.202` 实测是 **1082** 个，分布在三处：
 
 | 分区 | 数量 | 怎么解 |
 | --- | --- | --- |
-| `vendor_boot.img` 的 ramdisk | 520 | lz4 解压 + cpio 展开 |
-| `vendor_dlkm.img`（ext4） | 464 | `debugfs -R "rdump /lib/modules ..."` |
-| `system_dlkm.img`（erofs） | 96 | `fsck.erofs --extract=...` |
+| `vendor_boot.img` 的 ramdisk | 约 520 | lz4 解压 + cpio 展开 |
+| `vendor_dlkm.img`（ext4） | 约 464 | `debugfs -R "rdump /lib/modules ..."` |
+| `system_dlkm.img`（erofs） | 约 96 | `fsck.erofs --extract=...` |
 
 **三个都要解**。只查 `vendor_dlkm` 会漏掉 776 个符号——
 `ipc_log_string`、`qcom_smem_get`、`panel_event_notifier_register` 这些是由
@@ -957,8 +831,8 @@ ramdisk 里的 `smem.ko`、`qcom_ipc_logging.ko` 导出的。
 一条命令搞定（完整脚本见 附录 A）：
 
 ```bash
-bash extract-vendor-modules.sh /mnt/d/OOS/17.0.0.102/images /tmp/mods
-find /tmp/mods -name '*.ko' | wc -l     # 应该是 1080
+bash extract-vendor-modules.sh /path/to/firmware/images /tmp/mods
+find /tmp/mods -name '*.ko' | wc -l     # 本次应为 1082
 ```
 
 ### 8.3 跑门禁
@@ -973,22 +847,22 @@ bash abi-gate.sh out/vmlinux.symvers /tmp/mods
 期望输出：
 
 ```
-内核导出符号   : 16458          # 0138 版；1400 版是 16447
+内核导出符号   : 16458
 模块导出符号   : 46501
-待检模块总数   : 1080
+待检模块总数   : 1082
 
-=== vendor_boot_ramdisk : 520 个模块 ===
-  module_layout : {'0x4e276f37': 520}
-  干净 520 / 520 | CRC 不符 0 | 符号缺失 0
+=== vendor_boot_ramdisk : <实际数量> 个模块 ===
+  module_layout : {'0x4e276f37': <实际数量>}
+  干净 <实际数量> / <实际数量> | CRC 不符 0 | 符号缺失 0
 
-=== vendor_dlkm : 464 个模块 ===
-  干净 464 / 464 | CRC 不符 0 | 符号缺失 0
+=== vendor_dlkm : <实际数量> 个模块 ===
+  干净 <实际数量> / <实际数量> | CRC 不符 0 | 符号缺失 0
 
-=== system_dlkm : 96 个模块 ===
-  干净 96 / 96 | CRC 不符 0 | 符号缺失 0
+=== system_dlkm : <实际数量> 个模块 ===
+  干净 <实际数量> / <实际数量> | CRC 不符 0 | 符号缺失 0
 
-合计：干净 1080 / 1080 | CRC 不符 0 | 符号缺失 0
-module_layout 分布：{'0x4e276f37': 1080}
+合计：干净 1082 / 1082 | CRC 不符 0 | 符号缺失 0
+module_layout 分布：{'0x4e276f37': 1082}
 
 门禁结果: PASS ✔ 可以刷
 ```
@@ -1008,7 +882,7 @@ module_layout 分布：{'0x4e276f37': 1080}
 ### 9.1 打 boot.img（fastboot 用）
 
 ```bash
-bash repack-boot.sh /mnt/d/OOS/17.0.0.102/images/boot.img \
+bash repack-boot.sh /path/to/firmware/images/boot.img \
      out/arch/arm64/boot/Image  boot-new.img
 ```
 
@@ -1027,16 +901,29 @@ bash repack-boot.sh /mnt/d/OOS/17.0.0.102/images/boot.img \
 
 ### 9.2 打 AK3 zip（管理器 / recovery 用）
 
+AK3 只是把 `Image` 塞进 AnyKernel3 模板，不会改其他分区。手工做法：
+
 ```bash
-bash make-ak3.sh out/arch/arm64/boot/Image ./out 20261130-2231 \
-     AK3_BakaSU 4k /path/to/BakaSU_xxx.apk
+git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git /work/AnyKernel3
+cd /work/AnyKernel3
+cp /work/oneplus13/kernel_platform/common/out/arch/arm64/boot/Image ./Image
+
+# 按自己的设备改 anykernel.sh：
+#   kernel.string=...
+#   device.name1=CPH2653
+#   block=/dev/block/by-name/boot;
+# 只改 boot，不要加 dtbo / vendor_boot / vendor_dlkm
+
+zip -r9 ../AK3_OnePlus13.zip . -x '.git/*'
 ```
 
 生成的 zip 可以：
 
-- 丢进 BakaSU 管理器 → 模块 → 从本地安装
+- 丢进管理器 → 模块 → 从本地安装
 - recovery 里 sideload / 直接选包安装
 
+管理器 APK 单独安装，不要把 APK 和内核绑定在一起；管理器只认同一套源码/签名
+对应的驱动。
 ### 9.3 校验和
 
 ```bash
@@ -1055,7 +942,8 @@ sha256sum boot-new.img Image AK3_BakaSU_*.zip
 cd C:\Users\<你>\platform-tools
 .\adb.exe reboot bootloader
 .\fastboot.exe devices
-.\fastboot.exe flash boot D:\path\to\boot-new.img
+.\fastboot.exe getvar current-slot
+.\fastboot.exe flash boot_a D:\path\to\boot-new.img   # current-slot=b 时改成 boot_b
 .\fastboot.exe reboot
 ```
 
@@ -1073,7 +961,7 @@ adb shell su -c id        # 应为 uid=0(root)
 回滚（数据不受影响）：
 
 ```powershell
-.\fastboot.exe flash boot D:\OOS\17.0.0.102\images\boot.img
+.\fastboot.exe flash boot_a D:\path\to\stock-boot.img
 .\fastboot.exe reboot
 ```
 
@@ -1096,7 +984,8 @@ $t=[Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes('boot.i
 [regex]::Match($t,'Linux version 6\.6\.\d+\S*\s+\([^\)]{1,40}\)').Value
 ```
 
-`flash/flash.ps1 -Mode Rescue` 已经内置这个检查，看到 `builder@builder` 会直接拒绝。
+救砖时先跑上面的检查：看到 `builder@builder` 就说明手里不是原厂 boot，
+换回固件包 `images/boot.img`。
 
 ---
 
@@ -1106,9 +995,9 @@ $t=[Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes('boot.i
 | --- | --- | --- |
 | `unable to rename temporary ... No such file or directory` | 机械盘并发竞态 | 降到 `-j6`，加重试循环 |
 | `savedefconfig does not match ... gki_defconfig` | 改过 defconfig 没同步 | `make O=out savedefconfig && cp out/defconfig arch/arm64/configs/gki_defconfig` |
-| `fatal error: 'uapi/app_profile.h' file not found` | BakaSU 的 uapi 没复制 / 软链是断的 | 见 3.2、3.4 |
+| `fatal error: 'uapi/app_profile.h' file not found` | `drivers/kernelsu` 软链是断的 | 重跑对应管理器的官方 `kernel/setup.sh` |
 | `error: unused function 'susfs_switch_to_ksu_domain'` | 缺 `__maybe_unused` | 见 5.3 |
-| `You should use BakaSU as a git submodule` | Kbuild 的检查没删 | 见 3.5 |
+| `You should use BakaSU as a git submodule` | 驱动被复制出来，`KernelSU/.git` 丢失 | 用官方 `setup.sh` 软链，不要手工复制 `kernel/` |
 | `cc-option` 全部失败、`CFI_CLANG` 变成 n | 用了系统 clang | 用 prebuilts 里的 clang-r510928 |
 | `scripts/extract-ikconfig: not found` | 不在源码根目录 | `cd kernel_platform/common` 再跑 |
 | `No space left on device` | 磁盘满 | 至少留 80 GB |
@@ -1123,8 +1012,7 @@ $t=[Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes('boot.i
 | `repo: command not found` | `~/bin` 没进 PATH | `source ~/.bashrc` |
 | `repo sync` 一直卡 0% | 网络 / 代理 | 换网络；`-j4` |
 | `Permission denied (publickey)` | 用了 SSH 地址 | 全部换 HTTPS 地址 |
-| `KernelSU: version mismatch` | `KSU_VERSION` 不对 | 见 3.5；应为 `30700 + 提交数`（当前 35294） |
-| `zram_any_enabled: command not found` | 函数定义在 `zram.sh`，但 source 得太晚 | 见 PITFALLS 9.14；把三个 `source` 提到环境检查之前 |
+| `KernelSU: version mismatch` | 驱动和 APK 不是同一次 CI | 用同一个 `head_sha` 重新配对驱动和 APK |
 | `这个文件是自编内核，不是原厂 boot` | 救砖时选错了镜像 | 见 10.1；用固件包里的 `images/boot.img` |
 | `getprop verifiedbootstate` 返回 `green` | SUSFS 伪装了 cmdline | 见 PITFALLS 9.15；看 `fastboot getvar unlocked` |
 
@@ -1139,7 +1027,7 @@ $t=[Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes('boot.i
 | 发行版 | Ubuntu 24.04.5 LTS |
 | CPU | 12 核 |
 | 内存 | 15 GB（WSL 分到 12 GB） |
-| 磁盘 | 500 GB 机械盘（WDC WD5000AZLX），VHDX 放在 D: |
+| 磁盘 | 500 GB 机械盘（WDC WD5000AZLX） |
 | 工作目录 | `/work/oneplus13` |
 | 并发 | `-j6` + 重试循环 |
 | 首次编译（全新源码） | 约 40 分钟 |
@@ -1150,13 +1038,14 @@ $t=[Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes('boot.i
 > **"40 分钟"和"8 分钟"差在哪**：首次编译要把 3000+ 个 `.o` 全编一遍；
 > 之后只要不改动大量头文件，`make` 只会重编受影响的部分。
 > 换 SUSFS 版本、改 config、改 banner 都属于增量，8 分钟左右。
-> 跑 `--clean` 或者 `repo sync` 拉到新源码之后，又会回到 40 分钟。
+> 清空 `out/` 或者 `repo sync` 拉到新源码之后，又会回到 40 分钟。
 
 ---
 
-## 附录：三个工具脚本
+## 附录：三个离线辅助脚本（参考实现）
 
-下面三个脚本是上面流程里用到的工具，完整贴在这里，复制保存成对应文件名即可（`chmod +x` 后直接跑）。
+下面三段代码是上面流程里的离线辅助脚本，只作为教程参考。按需复制保存成对应文件名
+（`chmod +x` 后直接跑），不属于必须使用的本地自动化工具。
 
 ### 附录 A — 解出三个分区的模块
 
@@ -1168,7 +1057,7 @@ $t=[Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes('boot.i
 #  从原厂固件包里解出三个分区的 .ko 模块，供 ABI 门禁比对
 #
 #  为什么要三个分区：
-#    开机一共要加载 1080 个模块，分散在三处。只查 vendor_dlkm 会漏掉
+#    开机一般要加载 1080~1082 个模块，分散在三处。只查 vendor_dlkm 会漏掉
 #    776 个符号（smem.ko / qcom_ipc_logging.ko 在 vendor_boot 的 ramdisk 里）。
 #
 #  用法：extract-vendor-modules.sh <原厂固件 images 目录> <输出目录>
@@ -1272,7 +1161,7 @@ fi
 
 echo
 total=$(( $(count_ko "$D1") + $(count_ko "$D2") + $(count_ko "$D3") ))
-ok "合计 $total 个模块（预期 1080）"
+ok "合计 $total 个模块（本次固件预期 1082）"
 [ "$total" -ge 1000 ] || warn "数量偏少，门禁结果可能不准"
 ```
 
@@ -1286,7 +1175,7 @@ ok "合计 $total 个模块（预期 1080）"
 #  ABI 门禁 —— 判断这个内核刷上去会不会卡第一屏
 #
 #  原理：
-#    厂商那 1080 个 .ko 里，每个都记录了它期望的内核符号 CRC
+#    厂商那一千多个 .ko 里，每个都记录了它期望的内核符号 CRC
 #    （编译时算出来的，写在 ELF 的 __versions 段里）。
 #    如果新内核导出的同名符号 CRC 对不上，模块加载就会被拒绝，
 #    系统起不来 —— 表现就是"卡第一屏"。
@@ -1618,22 +1507,12 @@ git checkout 547ae94bcaec53d030398f857950c64662043a5d
 ls
 ```
 
-脚本会自动做这件事（`build/zram.sh` 的 `zram_fetch_patches` / `zram_apply`）。
-
 ### 13.4 配置项
 
 ```ini
 CONFIG_CRYPTO_LZ4K=y
 CONFIG_CRYPTO_LZ4KD=y
 CONFIG_LZ4KD_COMPRESS=y
-```
-
-`build/config.sh` 里对应：
-
-```bash
-FEAT_ZRAM_LZ4KD=1      # 默认只开这个
-FEAT_ZRAM_LZ4K=0
-FEAT_ZRAM_LZ4K_OPLUS=0
 ```
 
 ### 13.5 验证（编完先离线查）
@@ -1651,51 +1530,25 @@ adb shell "su -c 'grep -A2 \"name.*lz4kd\" /proc/crypto'"
 # 期望：name : lz4kd / driver : lz4kd-generic
 ```
 
-### 13.6 开机自动切换：`make-zram-module.sh`
+### 13.6 开机自动切换（可选，用户态）
 
-编完 Image 后，`build.sh` 会调用 `build/make-zram-module.sh` 生成一个
-**纯脚本**的 KernelSU 模块（里面没有任何 `.ko`）。
+编进 Image 只负责让内核支持 `lz4kd`。开机后把 zram 从 `[lz4]` 切到 `[lz4kd]`、
+以及把容量设为 `9126805504`（8.5 GiB），属于用户态的 KernelSU 模块行为，
+不是内核编译必需步骤。
 
-```bash
-bash build/make-zram-module.sh out 20261203-1200 lz4kd 9126805504
-#                            ↑输出目录  ↑构建时间  ↑算法  ↑容量(字节)
-```
+本教程不维护这类模块脚本。需要时请使用你信任的 ZRAM 模块，并在安装前确认：
 
-模块里有：
+1. 模块只操作 `/sys/block/zram0`，不替换厂商的
+   `oplus_bsp_hybridswap_zram.ko` 等模块；
+2. 使用 `/system/bin/swapon`，不要依赖 BusyBox 的 `swapon -p`；
+3. 开机后系统自己的 `mmd_setup` 可能先占用 zram，模块要有等待/重试逻辑。
 
-| 文件 | 作用 |
-| --- | --- |
-| `service.sh` | 开机看门狗：等 `sys.boot_completed=1`，盯 3 分钟，不对就补 |
-| `action.sh` | 管理器里点「执行」= 立刻切一次，不用重启 |
-| `config.prop` | 算法 / 容量 / 优先级 |
-
-装法：
+验证：
 
 ```bash
-adb push out/ZRAM_lz4kd_20261203-1200.zip /data/local/tmp/zram.zip
-adb shell "su -c 'ksud module install /data/local/tmp/zram.zip'"
-adb reboot
+adb shell "su -c 'cat /sys/block/zram0/comp_algorithm; cat /sys/block/zram0/disksize'"
+# 期望：[lz4kd] 和 9126805504
 ```
-
-重启后验证：
-
-```bash
-adb shell "su -c 'cat /sys/block/zram0/comp_algorithm; cat /proc/swaps; cat /data/local/tmp/zram-algo.log'"
-```
-
-期望：
-
-```
-lzo lzo-rle lz4 zstd lz4k zstdn zstdn_o [lz4kd]
-/dev/block/zram0   partition   8912892   0   100
-... 完成：lz4kd / 9126805504
-... 稳定，退出
-```
-
-**两个必须知道的坑**（详见 PITFALLS.md 第 9 章）：
-
-1. `swapon -p` 不能走 BusyBox（不支持 `-p`），必须显式用 `/system/bin/swapon`
-2. 系统自己的 `mmd_setup` 会在开机时抢 zram，所以必须用看门狗而不是一次性设置
 
 ---
 
@@ -1769,50 +1622,21 @@ adb shell "su -c 'grep -E \"start_rekernel|rekernel_netlink_start\" /proc/kallsy
 
 ---
 
-## 15. 内核模块实现方式：KPM / KPN
+## 15. KPM / KPN（本教程不启用）
 
-### 15.1 区别
+| 方式 | 做什么 |
+| --- | --- |
+| `N/A` | 不处理，本教程默认 |
+| `KPN` | 给编好的 Image 打 KernelPatch-Next 补丁 |
+| `KPM` | 给 Image 打 KernelPatch 补丁 |
 
-| 方式 | 工具 | 做什么 | 风险 |
-| --- | --- | --- | --- |
-| `N/A` | 无 | 不处理（默认） | 无 |
-| `KPN` | `kptools` | 给编好的 Image 打 KernelPatch-Next 补丁（APatch 系） | 低（纯二进制补丁，不改源码） |
-| `KPM` | `patch_linux` | 打 KernelPatch 补丁 | 中（需要源码里有对应支持） |
+KPM / KPN 不是这次真机验证的一部分，本教程不维护对应的本地工具和参数。
+首次编译请保持 `N/A`，先把开机、root、ABI 门禁跑通。
 
-`build/config.sh`：
+如果以后要自行尝试，顺序必须是：
 
-```bash
-KPM_MODE="N/A"     # N/A / KPN / KPM
-KPN_TOOLS_DIR=""   # 留空 = 用 patches/kpn/ 里的工具
+```text
+编译 → ABI 门禁 PASS → 再对 Image 打 KPN/KPM 补丁 → 打包 → 刷机
 ```
 
-### 15.2 工具放哪
-
-脚本按这个顺序找：
-
-1. `KPN_TOOLS_DIR` 指定的目录
-2. `patches/kpn/`（仓库自带）
-3. 都没有 → 报错
-
-需要的文件：
-
-```
-patches/kpn/kptools-linux     (x86-64)
-patches/kpn/kpimg-linux
-patches/kpn/patch_linux
-```
-
-### 15.3 重要：门禁顺序
-
-KPN / KPM 会改动 Image 本身，**打完补丁后 ABI 门禁的结论会失真**。
-所以 `build.sh` 把门禁挪到打补丁**之前**做。
-
-### 15.4 架构限制
-
-`kptools` 是 x86-64 的，只能在 x86 的 WSL / Linux 上跑。
-在 ARM 机器上会明确报错，不会静默失败。
-
-### 15.5 现状
-
-工具已放进 `patches/kpn/`，但 `KPM_MODE` 默认是 `N/A`，
-**没有在真机上验证过 KPN / KPM**。想试就把 `KPM_MODE` 改成 `KPN` 再编。
+因为 KPN / KPM 会改动 Image 本身，打完补丁后再跑 ABI 门禁，结论会失真。

@@ -2,6 +2,13 @@
 out/
 backup/
 
+# 本地工具与模板，不随教程发布
+build/
+flash/
+templates/
+patches/kpm/
+patches/kpn/
+
 # 二进制
 *.img
 *.zip

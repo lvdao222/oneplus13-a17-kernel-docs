@@ -38,6 +38,7 @@
 1. `scripts/setlocalversion` 最后一行改成 `echo "6.6.118-android15-8-o-4k"`
 2. `include/linux/sched.h` 里 SysV IPC 用 KABI 槽位 6/7/8
 3. `drivers/Makefile` + `drivers/Kconfig` 挂 `kernelsu`
+   - 使用管理器官方 `kernel/setup.sh` 时这一步会自动完成
 4. `security/Makefile` + `security/Kconfig` 挂 `baseband-guard`
    - `security/baseband-guard` 必须是**整个目录**的软链（`ln -s ../Baseband-guard`），
      只链 `Makefile`/`Kconfig` 会报
@@ -52,15 +53,8 @@
 
 ## SUSFS 版本策略
 
-这里放的是**快照**（v2.4.0，commit `27dd26e1`），用于离线复现和"上游最新打不上"时兜底。
+这里放的是**固定快照**：v2.4.0，commit `27dd26e169d1ccec7b4d48bb2d157aaa90bb18a5`。
+教程默认直接使用这份快照，保证三个管理器的补丁内容一致、离线可复现。
 
-实际构建时的默认行为是**拉上游最新**：
-
-```text
-git clone -b gki-android15-6.6 https://gitlab.com/simonpunk/susfs4ksu.git
-  ├─ 试打补丁 → 成功就用它
-  ├─ 失败 → git checkout HEAD~1 再试（最多 3 次）
-  └─ 全都失败 → 才用这里的快照
-```
-
-想钉死某个版本，设 `SUSFS_COMMIT`；想强制用快照，设 `SUSFS_SOURCE="pinned"`。
+如果以后要跟上游最新，先单独 clone 到临时目录，用 `patch --dry-run` 试打；
+通过后再正式应用。不要把“最新”直接覆盖到已经打过补丁的源码树上。

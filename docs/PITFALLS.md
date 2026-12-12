@@ -3,6 +3,9 @@
 这份文档记录**所有踩过的坑**，包括为什么踩、怎么发现、怎么解决、以后怎么避免。
 比 [BUILD.md](BUILD.md) 详细得多。BUILD 讲"怎么做"，这份讲"为什么这么做"和"做错会怎样"。
 
+> 这是跨多个阶段积累的历史记录。涉及具体编译和刷机命令时，以
+> [BUILD.md](BUILD.md) 和三个管理器分教程的现行手工流程为准。
+
 分四类：
 
 1. **致命坑** —— 直接导致开不了机
@@ -753,7 +756,7 @@ KSU_VERSION := $(shell expr 30000 + $(KSU_LOCAL_VERSION) + 700)
 rm -rf "$KSU/.git"
 ```
 
-然后把 `Kbuild` 里的版本号写死（见 BUILD.md 3.5）。
+然后把 `Kbuild` 里的版本号写死（见 [BUILD.md](BUILD.md) 第 3 章）。
 
 ---
 
@@ -827,7 +830,8 @@ gh api "repos/Baka-SU/BakaSU/actions/workflows/build-manager.yml/runs?branch=mai
 同一次 run 的 `head_sha` 既决定驱动源码，也决定 APK 的 `versionCode`，
 所以两边天然一致。
 
-`build/build.sh` 已经内置这个逻辑，并且**编译失败会自动回退到上一个成功的 CI**。
+手工流程同样按这个规则做：编译失败就往前再找一个成功的 CI run，
+**驱动和 APK 一起换**，不要只换其中一边。
 
 #### 还有个更隐蔽的坑：签名哈希
 
@@ -842,15 +846,13 @@ APK 的签名对不上，内核根本不认它是管理器 —— 表现是管�
 但一直显示"未安装"或拿不到 root。所以 **APK 必须来自官方 CI，不能自己重签**，
 除非你同时把新签名编译进内核（`KSU_EXPECTED_SIZE` / `KSU_EXPECTED_HASH`）。
 
-验证方法：
+验证方法：用 APK 签名检查工具查看管理器的证书大小与 SHA-256，两个值都要和
+`manager_sign.h` 里的一致。BakaSU 官方签名基准是：
 
-```bash
-python3 build/manager-apk.py inspect --apk BakaSU_xxx.apk
-# SIZE=0x0377
-# SHA256=d3469712b6214462764a1d8d3e5cbe1d6819a0b629791b9f4101867821f1df64
+```text
+0x0377
+d3469712b6214462764a1d8d3e5cbe1d6819a0b629791b9f4101867821f1df64
 ```
-
-两个值都要和 `manager_sign.h` 里的一致。
 
 #### 重签名时还必须关掉 v1 签名
 
@@ -920,7 +922,8 @@ ln -s ../Baseband-guard security/baseband-guard
 ls security/baseband-guard/        # 应该能看到 baseband_guard.c
 ```
 
-`build/fixups.sh` 已经改成整目录软链，并且会识别旧脚本留下的"半吊子"目录并修正。
+手工做法也是整目录软链。如果 `security/baseband-guard/` 不是软链，或里面只有
+`Makefile` / `Kconfig`，先删掉再重新按上面命令链接。
 
 > 这个坑的迷惑之处在于：BBG 自己的 Makefile 打印了一堆"检查通过"的日志，
 > 真正报错的是上一层 kbuild，看起来像是内核配置问题。
@@ -1420,7 +1423,7 @@ strings out/arch/arm64/boot/Image | grep -m1 '6.6.118'
 
 # 2. ABI 门禁
 bash abi-gate.sh out/vmlinux.symvers /tmp/mods
-# 必须 PASS，1080/1080，module_layout = 0x4e276f37
+# 必须 PASS，本次固件 1082/1082，module_layout = 0x4e276f37
 
 # 3. 镜像结构
 python3 - <<'PY'
@@ -1969,7 +1972,7 @@ adb shell "su -c 'cat /proc/version'"
 
 adb shell "su -c 'dd if=/dev/block/by-name/boot_a of=/data/local/tmp/b.img bs=1M'"
 adb pull /data/local/tmp/b.img
-# 与 release/out/boot-*.img 比 SHA256
+# 与 out/boot-*.img 比 SHA256
 
 adb shell "su -c 'grep -c rekernel /proc/kallsyms'"
 ```
@@ -1998,12 +2001,12 @@ diff out/config-20261203-0138.txt dev.config && echo "配置一致"
 
 | 想查什么 | 用什么 |
 | --- | --- |
-| 编译时的完整配置 | `release/out/config-<时间>.txt` |
+| 编译时的完整配置 | `out/.config` 或打包时导出的 `config-<时间>.txt` |
 | 某个功能有没有编进去 | `/proc/kallsyms` 搜符号、`/proc/crypto`、`/proc/hmbird_sched/` |
 | 算法 | `cat /sys/block/zram0/comp_algorithm` |
 | 内核真实身份 | `cat /proc/version` |
 
-### 9.8 坑：`make-zram-module.sh` 用相对路径输出，zip 报 `No such file or directory`
+### 9.8 坑：ZRAM 模块打包用相对路径，zip 报 `No such file or directory`
 
 **现象**：
 
@@ -2013,7 +2016,8 @@ zip error: Could not create output file (out/ZRAM_lz4kd_xxx.zip)
 ```
 
 **根因**：打包阶段会 `cd "$STAGE"` 进临时目录，此时相对路径 `out/...` 指向了
-临时目录下的 `out/`，不存在。
+临时目录下的 `out/`，不存在。这个问题和内核编译无关，但打包任何 KernelSU
+模块时都可能遇到。
 
 **解法**：进临时目录之前把输出目录转成绝对路径：
 
@@ -2060,7 +2064,7 @@ OUTDIR="$(cd "$OUTDIR" && pwd)"
 
 ```bash
 C=/work/oneplus13/kernel_platform/common
-SNAP=/mnt/d/oneplus13-baka/release/patches/susfs4ksu
+SNAP=/path/to/oneplus13-tutorial/patches/susfs4ksu
 
 cp -f $SNAP/include/linux/susfs.h     $C/include/linux/susfs.h
 cp -f $SNAP/include/linux/susfs_def.h $C/include/linux/susfs_def.h
@@ -2247,7 +2251,7 @@ grep -aq "Re:Kernel" out/arch/arm64/boot/Image
 
 ```text
 6A9FDB65...8ACC3A  boot_backup_stock_20261203.img
-6A9FDB65...8ACC3A  release/out/boot-20261201-1400.img   ← 一模一样
+6A9FDB65...8ACC3A  out/boot-20261201-1400.img   ← 一模一样
 B8360295...493BD4  D:\OOS\17.0.0.102\images\boot.img    ← 这才是原厂
 B8360295...493BD4  stock_boot.img
 ```
@@ -2270,9 +2274,9 @@ B8360295...493BD4  stock_boot.img
 **解法**：
 
 1. 备份文件按内容命名，不按愿望命名：`boot_backup_<内核串>-<时间>.img`
-2. `flash.ps1 -Mode Rescue` 现在会先读 banner，看到 `builder@builder` 直接拒绝：
+2. 救砖前先读 banner，看到 `builder@builder` 就拒绝使用这个文件：
 
-   ```
+   ```text
    [XX]   这个文件是自编内核，不是原厂 boot！
    ```
 
@@ -2281,49 +2285,15 @@ B8360295...493BD4  stock_boot.img
 **教训**：`dd` 只能备份"现在是什么"，不能备份"原来是什么"。
 第一次刷机之前那一份才是原厂，之后所有"备份"都是自编的。
 
-### 9.14 坑：`build.sh --dry-run` 报 `zram_any_enabled: command not found`
+### 9.14 坑：`command not found` 不是内核编译错误
 
-**现象**：
+**现象**：某条命令报 `xxx: command not found`，但配置和补丁看起来都没问题。
 
-```
-[ 1/13] 检查编译环境
-   ✔ 功能组合 : BBG NETFILTER CCM UNICODE HMBIRD DROIDSPACES SUSFS ZRAM-LZ4KD REKERNEL
-build/build.sh: line 266: zram_any_enabled: command not found
-```
+**根因**：当前 shell 没有加载对应的函数、工具或 `PATH`，不是内核源码错误。
 
-**根因**：函数定义在 `build/zram.sh` 里，但 `build.sh` 直到**第 7 步**
-（打功能补丁）才 `source` 它。而第 1 步打印"功能组合"摘要时就要调用
-`zram_any_enabled`，那时函数还不存在。
-
-`rekernel.sh` / `kpm.sh` 同理。
-
-**为什么之前没发现**：这个报错不致命（`if` 条件失败就当 false 跳过），
-所以正常编译还能跑完，只是摘要里少一行 `ZRAM : 目标算法 lz4kd`。
-只有仔细看 dry-run 输出才会注意到。
-
-**解法**：把三个 `source` 提到脚本前面（环境检查之前）。这三个文件
-只定义函数和默认变量，没有副作用，提前 source 是安全的。
-
-```bash
-# 在 step "检查编译环境" 之前
-source "$SCRIPT_DIR/zram.sh"
-source "$SCRIPT_DIR/rekernel.sh"
-source "$SCRIPT_DIR/kpm.sh"
-```
-
-同时删掉第 7 步里重复的那三行——留着不会报错，但会让人误以为
-必须在那里才 source。
-
-**验证**：
-
-```bash
-bash build/build.sh --dry-run 2>&1 | head -14
-# 应看到：
-#   ✔ 功能组合 : ... ZRAM-LZ4KD REKERNEL
-#   · ZRAM     : 目标算法 lz4kd
-#   · Re-Kernel: 编进 Image（CONFIG_REKERNEL=y）
-# 且没有任何 command not found
-```
+**解法**：手工流程只执行 [BUILD.md](BUILD.md) 里明确写出的命令。看到
+`command not found` 时先检查当前目录、`PATH` 和命令是否拼错，不要把它当成
+Kbuild 或 Kconfig 问题去改内核源码。
 
 ### 9.15 坑：`getprop ro.boot.verifiedbootstate` 显示 `green`，以为没解锁
 
@@ -2459,9 +2429,79 @@ adb shell "su -c 'dd if=/dev/block/by-name/boot_a of=/data/local/tmp/_t.img bs=1
 # 100663296 bytes (96 M) copied
 ```
 
-**`flash.ps1` 已修**（2026-12-03）：`Backup-Boot` 和 `Invoke-Verify`
-现在都用 `/data/local/tmp`，并且改成"看输出里有没有 `bytes copied`"
-而不是只看退出码——`dd` 失败时退出码可能被 `su` 吞掉。
+**手工做法**：备份和校验都写到 `/data/local/tmp`，并且看输出里有没有
+`bytes copied`，不要只看退出码——`dd` 失败时退出码可能被 `su` 吞掉。
 
 **顺带**：这个问题是间歇性的。SUSFS 的 mount 隐藏有时序，
 刚开机时可能还通，跑一会儿就断了。所以**不要用"上次能跑"来推断"这次也行"**。
+
+---
+
+### 9.18 坑：换固件后门禁 PASS 是假的（缓存没跟固件走）
+
+**现象**：固件从 17.0.0.102 换到 17.0.1.202，门禁照样 1080/1080 PASS，
+但新固件实际有 1082 个模块，且 `oplus_bsp_zram_opt.ko` 需要新 hook。
+
+**根因**：模块目录里已有上一版固件的 `.ko`，解包步骤看到文件存在就跳过，
+于是门禁比的还是旧模块。
+
+**解法**：每次换固件都把模块解包到**新的空目录**，或按固件目录名隔离
+（例如 `vendor-modules-17.0.1.202/`）。不要在旧目录上增量复用。
+
+**教训**：换固件后先看门禁里的模块总数，和 `images/` 里的模块数对不上就是缓存旧了。
+
+---
+
+### 9.19 坑：新固件的 vendor hook 要"声明 + 调用 + 导出"三件套
+
+**现象**：17.0.1.202 的 `oplus_bsp_zram_opt.ko` 引用
+`__tracepoint_android_vh_mm_get_zone_mark`，门禁报符号缺失。
+
+**根因**：这个 hook 在 OnePlusOSS 16.0.9.401 基线、AOSP common、
+Numbersf Action-Build 里都没有，是 17.0.1.202 新加的。
+
+**解法**（三处缺一不可）：
+
+1. `include/trace/hooks/vmscan.h` 声明：
+
+   ```c
+   DECLARE_HOOK(android_vh_mm_get_zone_mark,
+   	TP_PROTO(struct zone *zone, unsigned long *mark),
+   	TP_ARGS(zone, mark));
+   ```
+
+2. `mm/vmscan.c` 的 `pgdat_balanced()` 里调用：
+
+   ```c
+   trace_android_vh_mm_get_zone_mark(zone, &mark);
+   ```
+
+3. `drivers/android/vendor_hooks.c` 导出：
+
+   ```c
+   EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_get_zone_mark);
+   ```
+
+**只做 1+2 不够**：tracepoint 会进 `vmlinux`，但不会进 `vmlinux.symvers`，
+门禁仍然 FAIL。验证方法：
+
+```bash
+grep mm_get_zone_mark common/out/vmlinux.symvers   # 必须有 3 行
+```
+
+补丁：`patches/0002-mm-vmscan-add-android_vh_mm_get_zone_mark-hook.patch`，
+按 [BUILD.md](BUILD.md) 的公共补丁顺序手工应用。
+
+### 9.20 坑：以为切管理器要清源码树、重新等 30 分钟
+
+**现象**：看到三个管理器就想每次都删源码树 + `repo sync`，以为切换要重来一遍。
+
+**实际**：
+
+- 为每个管理器准备独立源码树后，切换目录不会碰别的树，也不需要重新同步。
+  BakaSU 的 `drivers/kernelsu` 是 BakaSU 驱动，FinaSU 的是 FinaSU 驱动，
+  混在一棵树里才会出问题。
+- `repo sync` 只在某个源码树还不存在时发生，20~60 分钟；之后切换目录不会再同步。
+- 改配置、换补丁或清掉 `out/` 后是全量编译，机械盘上约 9~10 分钟；
+  这不是 30 分钟，也不是“卡住了”。
+- 只有源码树被改坏，或者混进了别的管理器驱动时，才需要重建那一个源码树。
